@@ -8,12 +8,12 @@ defmodule Pretzel.Application do
   @impl true
   def start(_type, _args) do
     children = [
-      # Starts a worker by calling: Pretzel.Worker.start_link(arg)
-      # {Pretzel.Worker, arg}
+      {DynamicSupervisor, strategy: :one_for_one, name: Pretzel.ProcessSupervisor},
+      {Task.Supervisor, name: Pretzel.HealthSupervisor},
+      Pretzel.LogStore,
+      Pretzel.Stack
     ]
 
-    # See https://hexdocs.pm/elixir/Supervisor.html
-    # for other strategies and supported options
     opts = [strategy: :one_for_one, name: Pretzel.Supervisor]
     Supervisor.start_link(children, opts)
   end
