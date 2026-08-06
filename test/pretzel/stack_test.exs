@@ -17,7 +17,7 @@ defmodule Pretzel.StackTest do
 
     tmp_dir =
       Path.join(
-        System.tmp_dir!(),
+        physical_path(System.tmp_dir!()),
         "pretzel-stack-test-#{System.pid()}-#{System.unique_integer([:positive, :monotonic])}"
       )
 
@@ -1164,6 +1164,23 @@ defmodule Pretzel.StackTest do
   defp process_summary(name) do
     Stack.snapshot().processes
     |> Enum.find(&(&1.name == name))
+  end
+
+  # macOS reports the system temporary directory through the `/var` symlink, but a
+  # spawned process reports the physical `/private/var` path. Fixtures compare their
+  # inherited working directory against the configured value, so tests resolve the
+  # physical path before they configure it.
+  defp physical_path(path) do
+    path
+    |> Path.split()
+    |> Enum.reduce("/", fn segment, resolved ->
+      joined = Path.join(resolved, segment)
+
+      case File.read_link(joined) do
+        {:ok, target} -> Path.expand(target, resolved)
+        {:error, _not_a_link} -> joined
+      end
+    end)
   end
 
   defp read_pid(path) do
