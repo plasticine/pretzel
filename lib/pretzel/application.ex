@@ -10,6 +10,7 @@ defmodule Pretzel.Application do
     children = [
       {DynamicSupervisor, strategy: :one_for_one, name: Pretzel.ProcessSupervisor},
       {Task.Supervisor, name: Pretzel.HealthSupervisor},
+      Pretzel.Logs.Supervisor,
       Pretzel.LogStore,
       Pretzel.Stack
     ]

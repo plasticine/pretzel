@@ -1,0 +1,409 @@
+defmodule Pretzel.Logs.Writer do
+  @moduledoc """
+  Serializes durable log writes through one SQLite connection.
+
+  Admissions are synchronous: callers receive a cursor only after their complete
+  batch commits. The writer flushes at 100 records or after 100 milliseconds,
+  whichever happens first. A failed batch is rolled back, reported to every
+  admitted caller, and stops the writer so its supervisor can restart it.
+  """
+
+  use GenServer
+
+  alias Exqlite.Sqlite3
+  alias Pretzel.Error
+
+  defmodule Record do
+    @moduledoc """
+    Contains one normalized log record ready for durable storage.
+
+    Ingestors construct records only after bounding and sanitizing process output.
+    Optional structured fields stay `nil`; SQLite flags are represented as
+    booleans at this boundary.
+    """
+
+    @enforce_keys [:process_name, :run_id, :arrival_at_utc_us, :message, :source]
+    defstruct process_name: nil,
+              run_id: nil,
+              arrival_at_utc_us: nil,
+              message: nil,
+              source: nil,
+              level: nil,
+              parsed_message: nil,
+              logger: nil,
+              structured_fields_json: nil,
+              truncated: false,
+              invalid_utf8: false,
+              parser_failure: false,
+              preceding_gap: false
+
+    @type source :: :managed_output | :pretzel_diagnostic
+
+    @type t :: %__MODULE__{
+            process_name: String.t(),
+            run_id: String.t() | integer(),
+            arrival_at_utc_us: integer(),
+            message: String.t(),
+            source: source(),
+            level: String.t() | nil,
+            parsed_message: String.t() | nil,
+            logger: String.t() | nil,
+            structured_fields_json: String.t() | nil,
+            truncated: boolean(),
+            invalid_utf8: boolean(),
+            parser_failure: boolean(),
+            preceding_gap: boolean()
+          }
+  end
+
+  @batch_size 100
+  @flush_interval_ms 100
+  @sqlite_integer_min -9_223_372_036_854_775_808
+  @sqlite_integer_max 9_223_372_036_854_775_807
+
+  @insert_sql """
+  INSERT INTO log_records (
+    process_name,
+    run_id,
+    arrival_at_utc_us,
+    message,
+    source,
+    level,
+    parsed_message,
+    logger,
+    structured_fields_json,
+    truncated,
+    invalid_utf8,
+    parser_failure,
+    preceding_gap
+  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+  """
+
+  @doc """
+  Starts the single writer for an initialized `:connection` and its `:database` path.
+
+  `Pretzel.Logs.Supervisor` is the supported owner. It passes the connection
+  after migrations complete and retains it across writer child restarts.
+  """
+  @spec start_link(keyword()) :: GenServer.on_start()
+  def start_link(opts) do
+    {name, init_opts} = Keyword.pop(opts, :name)
+
+    if name do
+      GenServer.start_link(__MODULE__, init_opts, name: name)
+    else
+      GenServer.start_link(__MODULE__, init_opts)
+    end
+  end
+
+  @doc """
+  Admits one normalized record and returns its committed SQLite cursor.
+
+  The call waits for the record's whole batch. A failed batch returns the same
+  actionable error to every caller admitted to that transaction.
+  """
+  @spec admit(GenServer.server(), Record.t()) :: {:ok, pos_integer()} | {:error, Error.t()}
+  def admit(writer, %Record{} = record) do
+    with :ok <- validate_record(record) do
+      try do
+        GenServer.call(writer, {:admit, record}, :infinity)
+      catch
+        :exit, _reason -> {:error, unavailable_error()}
+      end
+    end
+  end
+
+  @impl true
+  def init(opts) do
+    connection = Keyword.fetch!(opts, :connection)
+    database = Keyword.fetch!(opts, :database)
+
+    case recover_connection(connection) do
+      :ok -> prepare_writer(connection, database)
+      {:error, reason} -> {:stop, writer_error(database, reason)}
+    end
+  end
+
+  @impl true
+  def handle_call({:admit, record}, from, state) do
+    state = enqueue(state, record, from)
+
+    if state.batch_count == @batch_size do
+      flush(state)
+    else
+      {:noreply, state}
+    end
+  end
+
+  @impl true
+  def handle_info({:flush, token}, %{flush_timer: {_timer, token}} = state) do
+    flush(state)
+  end
+
+  def handle_info({:flush, _stale_token}, state) do
+    {:noreply, state}
+  end
+
+  @impl true
+  def terminate(reason, state) do
+    cancel_flush(state.flush_timer)
+    Sqlite3.release(state.connection, state.insert_statement)
+
+    if shutdown?(reason) do
+      Sqlite3.close(state.connection)
+    end
+
+    :ok
+  end
+
+  defp recover_connection(connection) do
+    case Sqlite3.transaction_status(connection) do
+      {:ok, :idle} ->
+        :ok
+
+      {:ok, :transaction} ->
+        execute(connection, "ROLLBACK")
+    end
+  end
+
+  defp prepare_writer(connection, database) do
+    case Sqlite3.prepare(connection, @insert_sql) do
+      {:ok, statement} ->
+        {:ok,
+         %{
+           database: database,
+           connection: connection,
+           insert_statement: statement,
+           batch: [],
+           batch_count: 0,
+           flush_timer: nil
+         }}
+
+      {:error, reason} ->
+        {:stop,
+         writer_error(database, "could not prepare the insert statement: #{inspect(reason)}")}
+    end
+  end
+
+  defp enqueue(%{batch_count: 0} = state, record, from) do
+    token = make_ref()
+    timer = Process.send_after(self(), {:flush, token}, @flush_interval_ms)
+
+    %{state | batch: [{record, from}], batch_count: 1, flush_timer: {timer, token}}
+  end
+
+  defp enqueue(state, record, from) do
+    %{state | batch: [{record, from} | state.batch], batch_count: state.batch_count + 1}
+  end
+
+  defp flush(state) do
+    cancel_flush(state.flush_timer)
+    batch = Enum.reverse(state.batch)
+
+    case commit_batch(state, batch) do
+      {:ok, cursors} ->
+        reply_successes(batch, cursors)
+        {:noreply, clear_batch(state)}
+
+      {:error, reason} ->
+        error = writer_error(state.database, "batch failed: #{reason}")
+        reply_errors(batch, error)
+        {:stop, {:batch_failed, error.message}, clear_batch(state)}
+    end
+  end
+
+  defp commit_batch(state, batch) do
+    case Sqlite3.execute(state.connection, "BEGIN IMMEDIATE") do
+      :ok -> run_batch_transaction(state, batch)
+      {:error, reason} -> {:error, "could not begin the transaction: #{inspect(reason)}"}
+    end
+  end
+
+  defp run_batch_transaction(state, batch) do
+    result =
+      with {:ok, cursors} <- insert_records(state, batch),
+           :ok <- execute(state.connection, "COMMIT") do
+        {:ok, cursors}
+      end
+
+    case result do
+      {:ok, _cursors} = success ->
+        success
+
+      {:error, reason} ->
+        case Sqlite3.execute(state.connection, "ROLLBACK") do
+          :ok ->
+            {:error, reason}
+
+          {:error, rollback_reason} ->
+            {:error, "#{reason}; rollback failed: #{inspect(rollback_reason)}"}
+        end
+    end
+  end
+
+  defp insert_records(state, batch) do
+    Enum.reduce_while(batch, {:ok, []}, fn {record, _from}, {:ok, cursors} ->
+      case insert_record(state, record) do
+        {:ok, cursor} -> {:cont, {:ok, [cursor | cursors]}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:ok, cursors} -> {:ok, Enum.reverse(cursors)}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp insert_record(state, record) do
+    with :ok <- bind_record(state.insert_statement, record),
+         :done <- Sqlite3.step(state.connection, state.insert_statement),
+         {:ok, cursor} <- Sqlite3.last_insert_rowid(state.connection) do
+      {:ok, cursor}
+    else
+      unexpected -> {:error, "could not insert a log record: #{inspect(unexpected)}"}
+    end
+  end
+
+  defp bind_record(statement, record) do
+    Sqlite3.bind(statement, [
+      record.process_name,
+      record.run_id,
+      record.arrival_at_utc_us,
+      record.message,
+      source(record.source),
+      record.level,
+      record.parsed_message,
+      record.logger,
+      record.structured_fields_json,
+      flag(record.truncated),
+      flag(record.invalid_utf8),
+      flag(record.parser_failure),
+      flag(record.preceding_gap)
+    ])
+  end
+
+  defp source(:managed_output), do: "managed_output"
+  defp source(:pretzel_diagnostic), do: "pretzel_diagnostic"
+
+  defp flag(true), do: 1
+  defp flag(false), do: 0
+
+  defp validate_record(record) do
+    cond do
+      not is_binary(record.process_name) ->
+        invalid_record("process_name must be a string")
+
+      not valid_run_id?(record.run_id) ->
+        invalid_record("run_id must be a string or signed 64-bit integer")
+
+      not sqlite_integer?(record.arrival_at_utc_us) ->
+        invalid_record("arrival_at_utc_us must be a signed 64-bit integer")
+
+      not is_binary(record.message) ->
+        invalid_record("message must be a string")
+
+      record.source not in [:managed_output, :pretzel_diagnostic] ->
+        invalid_record("source must be :managed_output or :pretzel_diagnostic")
+
+      not optional_binary?(record.level) ->
+        invalid_record("level must be a string or nil")
+
+      not optional_binary?(record.parsed_message) ->
+        invalid_record("parsed_message must be a string or nil")
+
+      not optional_binary?(record.logger) ->
+        invalid_record("logger must be a string or nil")
+
+      not optional_binary?(record.structured_fields_json) ->
+        invalid_record("structured_fields_json must be a string or nil")
+
+      not flags_valid?(record) ->
+        invalid_record("log flags must be booleans")
+
+      true ->
+        :ok
+    end
+  end
+
+  defp valid_run_id?(run_id), do: is_binary(run_id) or sqlite_integer?(run_id)
+
+  defp sqlite_integer?(value) do
+    is_integer(value) and value >= @sqlite_integer_min and value <= @sqlite_integer_max
+  end
+
+  defp optional_binary?(value), do: is_nil(value) or is_binary(value)
+
+  defp flags_valid?(record) do
+    Enum.all?(
+      [record.truncated, record.invalid_utf8, record.parser_failure, record.preceding_gap],
+      &is_boolean/1
+    )
+  end
+
+  defp invalid_record(detail) do
+    correction = "Build the record from normalized log data before admission."
+
+    {:error,
+     %Error{
+       message: "invalid log record: #{detail}. #{correction}",
+       path: "",
+       field: :log_record,
+       correction: correction
+     }}
+  end
+
+  defp execute(connection, sql) do
+    case Sqlite3.execute(connection, sql) do
+      :ok -> :ok
+      {:error, reason} -> {:error, "#{sql} failed: #{inspect(reason)}"}
+    end
+  end
+
+  defp reply_successes(batch, cursors) do
+    Enum.zip_with(batch, cursors, fn {_record, from}, cursor ->
+      GenServer.reply(from, {:ok, cursor})
+    end)
+  end
+
+  defp reply_errors(batch, error) do
+    Enum.each(batch, fn {_record, from} -> GenServer.reply(from, {:error, error}) end)
+  end
+
+  defp clear_batch(state) do
+    %{state | batch: [], batch_count: 0, flush_timer: nil}
+  end
+
+  defp cancel_flush(nil), do: :ok
+
+  defp cancel_flush({timer, _token}) do
+    Process.cancel_timer(timer, async: true, info: false)
+    :ok
+  end
+
+  defp shutdown?(:shutdown), do: true
+  defp shutdown?({:shutdown, _reason}), do: true
+  defp shutdown?(_reason), do: false
+
+  defp unavailable_error do
+    correction =
+      "Check log subsystem status before retrying because the interrupted batch may have committed."
+
+    %Error{
+      message: "the log writer is unavailable and its commit result is unknown. #{correction}",
+      path: "",
+      field: :log_record,
+      correction: correction
+    }
+  end
+
+  defp writer_error(database, detail) do
+    correction = "Allow the log supervisor to restart the writer, then retry the admission."
+
+    %Error{
+      message: "could not write to log database #{database}: #{detail}. #{correction}",
+      path: database,
+      field: :log_record,
+      correction: correction
+    }
+  end
+end
