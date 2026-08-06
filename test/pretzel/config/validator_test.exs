@@ -2,6 +2,8 @@ defmodule Pretzel.Config.ValidatorTest do
   use ExUnit.Case, async: true
 
   alias Pretzel.Config.Process
+  alias Pretzel.Config.ReadyCheck
+  alias Pretzel.Config.ReadyCheck.Delay
   alias Pretzel.Config.Validator
   alias Pretzel.Error
 
@@ -28,7 +30,11 @@ defmodule Pretzel.Config.ValidatorTest do
       document = %{
         "version" => 1,
         "processes" => [
-          %{"name" => "database", "command" => "postgres", "ready" => %{}},
+          %{
+            "name" => "database",
+            "command" => "postgres",
+            "ready" => %{"checks" => [delay_check()]}
+          },
           %{
             "name" => "web",
             "command" => "mix",
@@ -54,7 +60,7 @@ defmodule Pretzel.Config.ValidatorTest do
                env: %{},
                unset_env: [],
                depends_on: [],
-               ready: %{},
+               ready: %ReadyCheck{timeout_ms: 30_000, checks: [%Delay{duration_ms: 1_000}]},
                health: nil,
                logs: nil
              }
@@ -267,6 +273,170 @@ defmodule Pretzel.Config.ValidatorTest do
     end
   end
 
+  describe "readiness validation" do
+    @describetag :readiness
+
+    test "requires a positive bounded timeout and a non-empty ordered check list", %{
+      directory: directory
+    } do
+      assert_error(Validator.validate(ready_document(%{}), @path, directory), "checks", "web")
+
+      assert_error(
+        Validator.validate(ready_document(%{"checks" => []}), @path, directory),
+        "checks",
+        "web"
+      )
+
+      for timeout <- ["0s", "1d", "4294967296ms"] do
+        ready = %{"timeout" => timeout, "checks" => [delay_check()]}
+
+        assert_error(
+          Validator.validate(ready_document(ready), @path, directory),
+          "timeout",
+          "web"
+        )
+      end
+    end
+
+    test "requires readiness check tables with supported types", %{directory: directory} do
+      assert_error(
+        Validator.validate(ready_document(%{"checks" => ["delay"]}), @path, directory),
+        "checks",
+        "web"
+      )
+
+      assert_error(
+        Validator.validate(ready_document(%{"checks" => [%{}]}), @path, directory),
+        "type",
+        "web"
+      )
+
+      assert_error(
+        Validator.validate(
+          ready_document(%{"checks" => [%{"type" => "udp"}]}),
+          @path,
+          directory
+        ),
+        "type",
+        "web"
+      )
+    end
+
+    test "requires each check type's fields and rejects inapplicable fields", %{
+      directory: directory
+    } do
+      for {type, field} <- [
+            {"delay", "duration"},
+            {"output", "pattern"},
+            {"http", "url"},
+            {"tcp", "port"},
+            {"command", "command"}
+          ] do
+        ready = %{"checks" => [%{"type" => type}]}
+        assert_error(Validator.validate(ready_document(ready), @path, directory), field, "web")
+      end
+
+      invalid = %{
+        "checks" => [
+          %{"type" => "delay", "duration" => "1s", "zeta" => true, "alpha" => true}
+        ]
+      }
+
+      error =
+        assert_error(
+          Validator.validate(ready_document(invalid), @path, directory),
+          "alpha",
+          "web"
+        )
+
+      assert error.message =~ "check at index 0"
+    end
+
+    test "allows delay only as the sole readiness check", %{directory: directory} do
+      ready = %{
+        "checks" => [
+          delay_check(),
+          %{"type" => "output", "pattern" => "ready"}
+        ]
+      }
+
+      error =
+        assert_error(Validator.validate(ready_document(ready), @path, directory), "checks", "web")
+
+      assert error.message =~ "delay"
+      assert error.message =~ "only"
+    end
+
+    test "compiles output patterns and reports invalid regular expressions", %{
+      directory: directory
+    } do
+      ready = %{"checks" => [%{"type" => "output", "pattern" => "["}]}
+
+      error =
+        assert_error(
+          Validator.validate(ready_document(ready), @path, directory),
+          "pattern",
+          "web"
+        )
+
+      assert error.message =~ "regular expression"
+    end
+
+    test "validates unique HTTP status codes from 100 through 599", %{directory: directory} do
+      for statuses <- ["200", [200, "204"], [99], [600], [200, 200]] do
+        ready = %{
+          "checks" => [
+            %{"type" => "http", "url" => "http://localhost/ready", "statuses" => statuses}
+          ]
+        }
+
+        assert_error(
+          Validator.validate(ready_document(ready), @path, directory),
+          "statuses",
+          "web"
+        )
+      end
+    end
+
+    test "validates TCP ports and non-empty probe identity strings", %{directory: directory} do
+      for port <- [0, 65_536, "4000"] do
+        ready = %{"checks" => [%{"type" => "tcp", "port" => port}]}
+        assert_error(Validator.validate(ready_document(ready), @path, directory), "port", "web")
+      end
+
+      for check <- [
+            %{"type" => "http", "url" => ""},
+            %{"type" => "tcp", "port" => 4_000, "host" => ""},
+            %{"type" => "command", "command" => ""}
+          ] do
+        field = check |> Enum.find(fn {_key, value} -> value == "" end) |> elem(0)
+        ready = %{"checks" => [check]}
+        assert_error(Validator.validate(ready_document(ready), @path, directory), field, "web")
+      end
+    end
+
+    test "validates command arguments and every probe duration", %{directory: directory} do
+      invalid_values = [
+        {%{"type" => "command", "command" => "check", "args" => ["ok", 1]}, "args"},
+        {%{"type" => "http", "url" => "http://localhost", "interval" => "0s"}, "interval"},
+        {%{
+           "type" => "http",
+           "url" => "http://localhost",
+           "request_timeout" => "1d"
+         }, "request_timeout"},
+        {%{"type" => "tcp", "port" => 4_000, "connect_timeout" => "4294967296ms"},
+         "connect_timeout"},
+        {%{"type" => "command", "command" => "check", "attempt_timeout" => "-1s"},
+         "attempt_timeout"}
+      ]
+
+      for {check, field} <- invalid_values do
+        ready = %{"checks" => [check]}
+        assert_error(Validator.validate(ready_document(ready), @path, directory), field, "web")
+      end
+    end
+  end
+
   describe "parse_duration/2" do
     test "accepts millisecond through hour units for timers and days only for retention" do
       assert {:ok, 1} = Validator.parse_duration("1ms", :timer)
@@ -290,6 +460,14 @@ defmodule Pretzel.Config.ValidatorTest do
 
   defp valid_document, do: %{"version" => 1, "processes" => [valid_process()]}
   defp valid_process, do: %{"name" => "web", "command" => "mix"}
+  defp delay_check, do: %{"type" => "delay", "duration" => "1s"}
+
+  defp ready_document(ready) do
+    %{
+      "version" => 1,
+      "processes" => [%{"name" => "web", "command" => "mix", "ready" => ready}]
+    }
+  end
 
   defp process_document(name),
     do: %{"version" => 1, "processes" => [%{"name" => name, "command" => "mix"}]}

@@ -3,6 +3,8 @@ defmodule Pretzel.ConfigTest do
 
   alias Pretzel.Config
   alias Pretzel.Config.Process
+  alias Pretzel.Config.ReadyCheck
+  alias Pretzel.Config.ReadyCheck.Delay
   alias Pretzel.Error
 
   setup do
@@ -30,6 +32,10 @@ defmodule Pretzel.ConfigTest do
 
         [processes.ready]
 
+        [[processes.ready.checks]]
+        type = "delay"
+        duration = "1s"
+
         [[processes]]
         name = "web"
         command = "mix"
@@ -54,7 +60,7 @@ defmodule Pretzel.ConfigTest do
                env: %{},
                unset_env: [],
                depends_on: [],
-               ready: %{}
+               ready: %ReadyCheck{timeout_ms: 30_000, checks: [%Delay{duration_ms: 1_000}]}
              } = database
 
       assert %Process{

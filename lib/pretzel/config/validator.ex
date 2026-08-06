@@ -3,6 +3,12 @@ defmodule Pretzel.Config.Validator do
 
   alias Pretzel.Config.HealthCheck
   alias Pretzel.Config.Process
+  alias Pretzel.Config.ReadyCheck
+  alias Pretzel.Config.ReadyCheck.Command
+  alias Pretzel.Config.ReadyCheck.Delay
+  alias Pretzel.Config.ReadyCheck.Http
+  alias Pretzel.Config.ReadyCheck.Output
+  alias Pretzel.Config.ReadyCheck.Tcp
   alias Pretzel.DependencyGraph
   alias Pretzel.Error
 
@@ -156,7 +162,7 @@ defmodule Pretzel.Config.Validator do
          {:ok, unset_env} <- binary_list(raw, "unset_env", [], path, name),
          :ok <- environment_overlap(env, unset_env, path, name),
          {:ok, depends_on} <- utf8_string_list(raw, "depends_on", [], path, name),
-         {:ok, ready} <- optional_table_value(raw, "ready", path, name, scope),
+         {:ok, ready} <- readiness(raw, path, name, scope),
          {:ok, health} <- optional_table_value(raw, "health", path, name, scope),
          {:ok, logs} <- optional_table_value(raw, "logs", path, name, scope),
          health_check = runtime_health_check(health) do
@@ -379,6 +385,328 @@ defmodule Pretzel.Config.Validator do
           "environment name #{inspect(name)} occurs in both env and unset_env",
           "Remove #{inspect(name)} from either env or unset_env."
         )
+    end
+  end
+
+  defp readiness(document, path, process, scope) do
+    case Map.fetch(document, "ready") do
+      :error ->
+        {:ok, nil}
+
+      {:ok, ready} when is_map(ready) ->
+        decode_readiness(ready, path, process)
+
+      {:ok, _value} ->
+        error(
+          path,
+          process,
+          "ready",
+          "#{scope} field \"ready\" must be a table",
+          "Define ready as a TOML table or remove it."
+        )
+    end
+  end
+
+  defp decode_readiness(ready, path, process) do
+    scope = "readiness for process #{inspect(process)}"
+
+    with :ok <- known_fields(ready, ~w(timeout checks), path, process, scope),
+         {:ok, timeout_ms} <-
+           duration_field(ready, "timeout", "30s", path, process, scope),
+         {:ok, checks} <- required(ready, "checks", path, process, scope),
+         {:ok, checks} <- readiness_checks(checks, path, process),
+         :ok <- delay_combination(checks, path, process) do
+      {:ok, %ReadyCheck{timeout_ms: timeout_ms, checks: checks}}
+    end
+  end
+
+  defp readiness_checks(checks, path, process) when is_list(checks) and checks != [] do
+    checks
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {check, index}, {:ok, decoded} ->
+      case readiness_check(check, index, path, process) do
+        {:ok, check} -> {:cont, {:ok, [check | decoded]}}
+        {:error, %Error{}} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, decoded} -> {:ok, Enum.reverse(decoded)}
+      {:error, %Error{}} = error -> error
+    end
+  end
+
+  defp readiness_checks(_checks, path, process) do
+    error(
+      path,
+      process,
+      "checks",
+      "readiness checks must be a non-empty ordered array of tables",
+      "Add at least one [[processes.ready.checks]] table."
+    )
+  end
+
+  defp readiness_check(check, index, path, process) when is_map(check) do
+    scope = "readiness check at index #{index}"
+
+    with {:ok, type} <- required(check, "type", path, process, scope) do
+      case type do
+        "delay" -> delay_check(check, path, process, scope)
+        "output" -> output_check(check, path, process, scope)
+        "http" -> http_check(check, path, process, scope)
+        "tcp" -> tcp_check(check, path, process, scope)
+        "command" -> command_check(check, path, process, scope)
+        _unsupported -> unsupported_check_type(type, path, process, scope)
+      end
+    end
+  end
+
+  defp readiness_check(_check, index, path, process) do
+    error(
+      path,
+      process,
+      "checks",
+      "readiness check at index #{index} must be a table",
+      "Define each check with a [[processes.ready.checks]] table."
+    )
+  end
+
+  defp unsupported_check_type(type, path, process, scope) do
+    error(
+      path,
+      process,
+      "type",
+      "#{scope} has unsupported type #{inspect(type)}",
+      "Set type to delay, output, http, tcp, or command."
+    )
+  end
+
+  defp delay_check(check, path, process, scope) do
+    with :ok <- known_fields(check, ~w(type duration), path, process, scope),
+         {:ok, duration_ms} <- required_duration(check, "duration", path, process, scope) do
+      {:ok, %Delay{duration_ms: duration_ms}}
+    end
+  end
+
+  defp output_check(check, path, process, scope) do
+    with :ok <- known_fields(check, ~w(type pattern), path, process, scope),
+         {:ok, pattern} <- required_utf8_string(check, "pattern", path, process, scope, false),
+         {:ok, pattern} <- compile_pattern(pattern, path, process) do
+      {:ok, %Output{pattern: pattern}}
+    end
+  end
+
+  defp http_check(check, path, process, scope) do
+    with :ok <-
+           known_fields(
+             check,
+             ~w(type url statuses interval request_timeout),
+             path,
+             process,
+             scope
+           ),
+         {:ok, url} <- required_utf8_string(check, "url", path, process, scope, true),
+         {:ok, statuses} <- http_statuses(check, path, process),
+         {:ok, interval_ms} <-
+           duration_field(check, "interval", "500ms", path, process, scope),
+         {:ok, request_timeout_ms} <-
+           duration_field(check, "request_timeout", "5s", path, process, scope) do
+      {:ok,
+       %Http{
+         url: url,
+         statuses: statuses,
+         interval_ms: interval_ms,
+         request_timeout_ms: request_timeout_ms
+       }}
+    end
+  end
+
+  defp tcp_check(check, path, process, scope) do
+    with :ok <-
+           known_fields(
+             check,
+             ~w(type port host interval connect_timeout),
+             path,
+             process,
+             scope
+           ),
+         {:ok, port} <- required(check, "port", path, process, scope),
+         :ok <- tcp_port(port, path, process),
+         {:ok, host} <- optional_utf8_string(check, "host", "127.0.0.1", path, process, scope),
+         {:ok, interval_ms} <-
+           duration_field(check, "interval", "500ms", path, process, scope),
+         {:ok, connect_timeout_ms} <-
+           duration_field(check, "connect_timeout", "5s", path, process, scope) do
+      {:ok,
+       %Tcp{
+         host: host,
+         port: port,
+         interval_ms: interval_ms,
+         connect_timeout_ms: connect_timeout_ms
+       }}
+    end
+  end
+
+  defp command_check(check, path, process, scope) do
+    with :ok <-
+           known_fields(
+             check,
+             ~w(type command args interval attempt_timeout),
+             path,
+             process,
+             scope
+           ),
+         {:ok, command} <-
+           required_utf8_string(check, "command", path, process, scope, true),
+         {:ok, args} <- utf8_string_list(check, "args", [], path, process),
+         {:ok, interval_ms} <-
+           duration_field(check, "interval", "500ms", path, process, scope),
+         {:ok, attempt_timeout_ms} <-
+           duration_field(check, "attempt_timeout", "5s", path, process, scope) do
+      {:ok,
+       %Command{
+         command: command,
+         args: args,
+         interval_ms: interval_ms,
+         attempt_timeout_ms: attempt_timeout_ms
+       }}
+    end
+  end
+
+  defp required_duration(document, field, path, process, scope) do
+    with {:ok, value} <- required(document, field, path, process, scope) do
+      duration_value(value, field, path, process)
+    end
+  end
+
+  defp duration_field(document, field, default, path, process, _scope) do
+    document
+    |> Map.get(field, default)
+    |> duration_value(field, path, process)
+  end
+
+  defp duration_value(value, field, path, process) do
+    case parse_duration(value, :timer) do
+      {:ok, milliseconds} ->
+        {:ok, milliseconds}
+
+      {:error, reason} ->
+        duration_error(reason, value, field, path, process)
+    end
+  end
+
+  defp duration_error(reason, value, field, path, process) do
+    detail =
+      case reason do
+        :invalid_format ->
+          "the #{field} field must be a duration string using ms, s, m, or h"
+
+        :must_be_positive ->
+          "the #{field} field must be a positive duration"
+
+        :retention_only_unit ->
+          "the #{field} field cannot use d because days are valid only for retention"
+
+        :outside_timer_range ->
+          "the #{field} field exceeds the supported timer range of 4_294_967_295 milliseconds"
+      end
+
+    error(
+      path,
+      process,
+      field,
+      "#{detail}; received #{inspect(value)}",
+      "Use a positive duration that fits the timer range, such as \"500ms\" or \"30s\"."
+    )
+  end
+
+  defp required_utf8_string(document, field, path, process, scope, nonempty?) do
+    with {:ok, value} <- required(document, field, path, process, scope) do
+      utf8_string(value, field, path, process, nonempty?)
+    end
+  end
+
+  defp optional_utf8_string(document, field, default, path, process, _scope) do
+    document
+    |> Map.get(field, default)
+    |> utf8_string(field, path, process, true)
+  end
+
+  defp utf8_string(value, field, path, process, nonempty?) do
+    if is_binary(value) and String.valid?(value) and (not nonempty? or value != "") do
+      {:ok, value}
+    else
+      requirement = if nonempty?, do: "a non-empty UTF-8 string", else: "a UTF-8 string"
+
+      error(
+        path,
+        process,
+        field,
+        "the #{field} field must be #{requirement}",
+        "Set #{field} to #{requirement}."
+      )
+    end
+  end
+
+  defp compile_pattern(pattern, path, process) do
+    case Regex.compile(pattern) do
+      {:ok, compiled} ->
+        {:ok, compiled}
+
+      {:error, reason} ->
+        error(
+          path,
+          process,
+          "pattern",
+          "the pattern field is not a valid regular expression: #{inspect(reason)}",
+          "Set pattern to a valid Elixir regular expression."
+        )
+    end
+  end
+
+  defp http_statuses(check, path, process) do
+    statuses = Map.get(check, "statuses", Enum.to_list(200..299))
+
+    if is_list(statuses) and
+         Enum.all?(statuses, &(is_integer(&1) and &1 >= 100 and &1 <= 599)) and
+         length(statuses) == length(Enum.uniq(statuses)) do
+      {:ok, statuses}
+    else
+      error(
+        path,
+        process,
+        "statuses",
+        "the statuses field must be a unique list of integers from 100 through 599",
+        "Remove duplicates and use only HTTP status integers from 100 through 599."
+      )
+    end
+  end
+
+  defp tcp_port(port, _path, _process) when is_integer(port) and port >= 1 and port <= 65_535,
+    do: :ok
+
+  defp tcp_port(_port, path, process) do
+    error(
+      path,
+      process,
+      "port",
+      "the port field must be an integer from 1 through 65535",
+      "Set port to an integer from 1 through 65535."
+    )
+  end
+
+  defp delay_combination([%Delay{}], _path, _process), do: :ok
+
+  defp delay_combination(checks, path, process) do
+    if Enum.any?(checks, &match?(%Delay{}, &1)) do
+      error(
+        path,
+        process,
+        "checks",
+        "a delay check is valid only as the sole readiness check",
+        "Remove the other checks or replace delay with a non-delay check."
+      )
+    else
+      :ok
     end
   end
 
