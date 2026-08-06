@@ -9,6 +9,7 @@ defmodule Pretzel.Stack do
   use GenServer
 
   alias Pretzel.Config
+  alias Pretzel.Config.Definition
   alias Pretzel.Config.Process, as: ProcessConfig
   alias Pretzel.DependencyGraph
   alias Pretzel.Error
@@ -84,7 +85,7 @@ defmodule Pretzel.Stack do
   defmodule State do
     @moduledoc false
 
-    defstruct path: nil, order: [], graph: nil, processes: %{}
+    defstruct definition: nil, order: [], processes: %{}
   end
 
   @doc """
@@ -189,19 +190,17 @@ defmodule Pretzel.Stack do
   end
 
   @impl true
-  def handle_call({:load, %Config{} = config}, _from, state) do
+  def handle_call({:load, %Definition{} = definition}, _from, state) do
     stop_all_processes(state)
-    {:ok, graph} = DependencyGraph.new(config.processes)
 
     processes =
-      Map.new(config.processes, fn spec ->
-        {spec.name, %Runtime{spec: spec}}
+      Map.new(definition.process_by_name, fn {name, spec} ->
+        {name, %Runtime{spec: spec}}
       end)
 
     state = %State{
-      path: config.path,
-      order: Enum.map(config.processes, & &1.name),
-      graph: graph,
+      definition: definition,
+      order: Enum.map(definition.processes, & &1.name),
       processes: processes
     }
 
@@ -222,13 +221,14 @@ defmodule Pretzel.Stack do
         }
       end)
 
-    {:reply, %{path: state.path, processes: summaries}, state}
+    path = if state.definition, do: state.definition.path
+    {:reply, %{path: path, processes: summaries}, state}
   end
 
   def handle_call({:start_process, name}, _from, state) do
     case Map.fetch(state.processes, name) do
       {:ok, _runtime} ->
-        names = DependencyGraph.dependency_closure(state.graph, name)
+        names = DependencyGraph.dependency_closure(state.definition.graph, name)
         state = set_desired(state, names, true)
         {:reply, :ok, reconcile(state, MapSet.new(names))}
 
@@ -237,7 +237,7 @@ defmodule Pretzel.Stack do
     end
   end
 
-  def handle_call(:start_all, _from, %State{path: nil} = state) do
+  def handle_call(:start_all, _from, %State{definition: nil} = state) do
     {:reply, no_config_error(), state}
   end
 
@@ -249,7 +249,7 @@ defmodule Pretzel.Stack do
   def handle_call({:stop_process, name}, _from, state) do
     case Map.fetch(state.processes, name) do
       {:ok, _runtime} ->
-        names = DependencyGraph.dependant_closure(state.graph, name)
+        names = DependencyGraph.dependant_closure(state.definition.graph, name)
         {:reply, :ok, stop_processes(state, names)}
 
       :error ->
@@ -260,7 +260,7 @@ defmodule Pretzel.Stack do
   def handle_call({:restart_process, name}, _from, state) do
     case Map.fetch(state.processes, name) do
       {:ok, _runtime} ->
-        affected_names = DependencyGraph.dependant_closure(state.graph, name)
+        affected_names = DependencyGraph.dependant_closure(state.definition.graph, name)
 
         desired_dependants =
           Enum.filter(affected_names, fn affected_name ->
@@ -268,7 +268,7 @@ defmodule Pretzel.Stack do
           end)
 
         state = stop_processes(state, affected_names)
-        startup_names = DependencyGraph.dependency_closure(state.graph, name)
+        startup_names = DependencyGraph.dependency_closure(state.definition.graph, name)
         state = set_desired(state, startup_names, true)
         state = reconcile(state, MapSet.new(startup_names))
         state = set_desired(state, desired_dependants, true)
@@ -629,10 +629,10 @@ defmodule Pretzel.Stack do
     :ok
   end
 
-  defp stop_all_processes(%State{path: nil} = state), do: state
+  defp stop_all_processes(%State{definition: nil} = state), do: state
 
   defp stop_all_processes(state) do
-    stop_processes(state, DependencyGraph.shutdown_order(state.graph))
+    stop_processes(state, DependencyGraph.shutdown_order(state.definition.graph))
   end
 
   defp stop_processes(state, names) do
@@ -855,7 +855,7 @@ defmodule Pretzel.Stack do
     {:error,
      %Error{
        message: "process #{inspect(name)} is not present in the loaded stack",
-       path: state.path || "",
+       path: if(state.definition, do: state.definition.path, else: ""),
        process: process,
        field: :name,
        correction: "Use a process name from the current stack snapshot."

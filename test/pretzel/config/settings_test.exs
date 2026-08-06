@@ -2,6 +2,7 @@ defmodule Pretzel.Config.SettingsTest do
   use ExUnit.Case, async: true
 
   alias Pretzel.Config
+  alias Pretzel.Config.Definition
   alias Pretzel.Config.HealthCheck
   alias Pretzel.Config.HealthCheck.Command
   alias Pretzel.Config.HealthCheck.Http
@@ -31,7 +32,7 @@ defmodule Pretzel.Config.SettingsTest do
     path = Path.join(directory, "pretzel.toml")
     File.write!(path, "version = 1\n[[processes]]\nname = \"web\"\ncommand = \"server\"\n")
 
-    assert {:ok, %Config{settings: settings, processes: [process]}} = Config.load(path)
+    assert {:ok, %Definition{settings: settings, processes: [process]}} = Config.load(path)
 
     assert settings == %Settings{
              logs: %Logs{
@@ -72,7 +73,7 @@ defmodule Pretzel.Config.SettingsTest do
     line_retention = 500
     """)
 
-    assert {:ok, %Config{settings: settings, processes: [%Process{} = process]}} =
+    assert {:ok, %Definition{settings: settings, processes: [%Process{} = process]}} =
              Config.load(path)
 
     assert settings.logs == %Logs{

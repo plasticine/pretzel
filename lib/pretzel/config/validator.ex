@@ -31,7 +31,11 @@ defmodule Pretzel.Config.Validator do
           | :retention_only_unit
           | :outside_timer_range
 
-  @type validated_config :: %{processes: [Process.t()], settings: Settings.t()}
+  @type validated_config :: %{
+          processes: [Process.t()],
+          graph: DependencyGraph.t(),
+          settings: Settings.t()
+        }
 
   @spec validate(term(), Path.t(), Path.t()) :: {:ok, [Process.t()]} | {:error, Error.t()}
   def validate(document, path, directory) do
@@ -54,8 +58,8 @@ defmodule Pretzel.Config.Validator do
          :ok <- process_array(raw_processes, path),
          {:ok, settings} <- Settings.decode(document, path),
          {:ok, processes} <- processes(raw_processes, path, directory, settings.logs),
-         :ok <- dependency_graph(processes, path) do
-      {:ok, %{processes: processes, settings: settings}}
+         {:ok, graph} <- dependency_graph(processes, path) do
+      {:ok, %{processes: processes, graph: graph, settings: settings}}
     end
   end
 
@@ -785,7 +789,7 @@ defmodule Pretzel.Config.Validator do
 
   defp dependency_graph(processes, path) do
     case DependencyGraph.new(processes) do
-      {:ok, _graph} -> :ok
+      {:ok, graph} -> {:ok, graph}
       {:error, reason} -> dependency_graph_error(reason, path)
     end
   end

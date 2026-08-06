@@ -127,6 +127,7 @@ defmodule Pretzel.StackTest do
     assert :ok = Stack.load(current_path)
     assert :ok = LogStore.append(process_name, "current log")
     current_snapshot = Stack.snapshot()
+    current_generation = :sys.get_state(Stack).definition.generation
 
     invalid_path =
       write_config(tmp_dir, [
@@ -136,6 +137,7 @@ defmodule Pretzel.StackTest do
 
     assert {:error, %Error{process: "broken", field: "command"}} = Stack.load(invalid_path)
     assert Stack.snapshot() == current_snapshot
+    assert :sys.get_state(Stack).definition.generation == current_generation
     assert Stack.logs(process_name, 10) == ["current log"]
   end
 

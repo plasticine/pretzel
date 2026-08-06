@@ -2,6 +2,7 @@ defmodule Pretzel.ConfigTest do
   use ExUnit.Case, async: true
 
   alias Pretzel.Config
+  alias Pretzel.Config.Definition
   alias Pretzel.Config.Process
   alias Pretzel.Config.ReadyCheck
   alias Pretzel.Config.ReadyCheck.Delay
@@ -48,7 +49,7 @@ defmodule Pretzel.ConfigTest do
         MIX_ENV = "dev"
         """)
 
-      assert {:ok, %Config{} = config} = Config.load(path)
+      assert {:ok, %Definition{} = config} = Config.load(path)
       assert config.path == Path.expand(path)
       assert [database, web] = config.processes
 
