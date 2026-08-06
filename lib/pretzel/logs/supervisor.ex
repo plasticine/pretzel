@@ -2,18 +2,27 @@ defmodule Pretzel.Logs.Supervisor do
   @moduledoc """
   Isolates durable log processes from managed runtime processes.
 
-  Start a configured instance with `:database` after configuration selects the
-  stack's log database. This supervisor runs migrations, hands the configured
-  connection to one writer, and rebuilds that writer after a child failure. The
-  root application starts an empty instance so the log failure domain exists
-  before later runtime wiring installs a database-backed instance.
+  Every instance owns a `Pretzel.Logs.Ingestion` domain holding a unique-key
+  ingestor registry and dynamic supervisor. A configured instance also runs
+  migrations, hands the configured connection to one writer, and rebuilds that
+  writer after a child failure. The root application starts the infrastructure
+  without a database before later runtime wiring installs the configured log
+  subtree.
+
+  The strategy is `:one_for_one` so the two children fail independently: a
+  writer crash leaves live ingestors registered and admitting into the restarted
+  writer, and an ingestion rebuild leaves the writer's batch untouched.
   """
 
   use Supervisor
 
   alias Pretzel.Error
+  alias Pretzel.Logs.Ingestion
   alias Pretzel.Logs.Migrations
   alias Pretzel.Logs.Writer
+
+  @registry Pretzel.Logs.Registry
+  @ingestor_supervisor Pretzel.Logs.IngestorSupervisor
 
   @doc false
   def start_link(opts) do
@@ -25,20 +34,33 @@ defmodule Pretzel.Logs.Supervisor do
 
   @impl true
   def init(opts) do
+    infrastructure = [{Ingestion, ingestion_opts(opts)}]
+
     case Keyword.fetch(opts, :database) do
-      {:ok, database} -> init_writer(database, opts)
-      :error -> Supervisor.init([], strategy: :one_for_one)
+      {:ok, database} -> init_writer(database, opts, infrastructure)
+      :error -> Supervisor.init(infrastructure, strategy: :one_for_one)
     end
   end
 
-  defp init_writer(database, opts) do
+  defp ingestion_opts(opts) do
+    Keyword.merge(
+      [
+        registry_name: Keyword.get(opts, :registry_name, @registry),
+        ingestor_supervisor_name:
+          Keyword.get(opts, :ingestor_supervisor_name, @ingestor_supervisor)
+      ],
+      Keyword.take(opts, [:max_ingestors])
+    )
+  end
+
+  defp init_writer(database, opts, infrastructure) do
     case Migrations.initialize(database) do
       {:ok, connection} ->
         writer_name = Keyword.get(opts, :writer_name, Writer)
 
-        children = [
-          {Writer, database: database, connection: connection, name: writer_name}
-        ]
+        children =
+          infrastructure ++
+            [{Writer, database: database, connection: connection, name: writer_name}]
 
         Supervisor.init(children, strategy: :one_for_one)
 
