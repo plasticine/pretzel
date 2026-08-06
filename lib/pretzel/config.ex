@@ -7,14 +7,19 @@ defmodule Pretzel.Config do
   command strings through a shell.
   """
 
+  alias Pretzel.Config.Settings
   alias Pretzel.Config.Toml
   alias Pretzel.Config.Validator
   alias Pretzel.Error
 
-  @enforce_keys [:path]
-  defstruct path: nil, processes: []
+  @enforce_keys [:path, :settings]
+  defstruct path: nil, processes: [], settings: nil
 
-  @type t :: %__MODULE__{path: String.t(), processes: [Pretzel.Config.Process.t()]}
+  @type t :: %__MODULE__{
+          path: String.t(),
+          processes: [Pretzel.Config.Process.t()],
+          settings: Settings.t()
+        }
 
   @doc """
   Reads one TOML file and returns its validated process records.
@@ -27,8 +32,13 @@ defmodule Pretzel.Config do
     %{path: path, directory: directory} = Toml.resolve(path, File.cwd!())
 
     with {:ok, document} <- Toml.decode_file(path),
-         {:ok, processes} <- Validator.validate(document, path, directory) do
-      {:ok, %__MODULE__{path: path, processes: processes}}
+         {:ok, validated} <- Validator.validate_config(document, path, directory) do
+      {:ok,
+       %__MODULE__{
+         path: path,
+         processes: validated.processes,
+         settings: validated.settings
+       }}
     end
   end
 

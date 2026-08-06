@@ -1,9 +1,14 @@
 defmodule Pretzel.Config.ValidatorTest do
   use ExUnit.Case, async: true
 
+  alias Pretzel.Config.HealthCheck
+  alias Pretzel.Config.HealthCheck.Command, as: HealthCommand
   alias Pretzel.Config.Process
   alias Pretzel.Config.ReadyCheck
   alias Pretzel.Config.ReadyCheck.Delay
+  alias Pretzel.Config.Settings
+  alias Pretzel.Config.Settings.Logs
+  alias Pretzel.Config.Settings.Tui
   alias Pretzel.Config.Validator
   alias Pretzel.Error
 
@@ -43,7 +48,7 @@ defmodule Pretzel.Config.ValidatorTest do
             "env" => %{"MIX_ENV" => "dev"},
             "unset_env" => ["DATABASE_URL"],
             "depends_on" => ["database"],
-            "health" => %{},
+            "health" => %{"type" => "command", "command" => "health-tool"},
             "logs" => %{}
           }
         ],
@@ -62,7 +67,7 @@ defmodule Pretzel.Config.ValidatorTest do
                depends_on: [],
                ready: %ReadyCheck{timeout_ms: 30_000, checks: [%Delay{duration_ms: 1_000}]},
                health: nil,
-               logs: nil
+               logs: %Logs{}
              }
 
       assert web == %Process{
@@ -74,8 +79,19 @@ defmodule Pretzel.Config.ValidatorTest do
                unset_env: ["DATABASE_URL"],
                depends_on: ["database"],
                ready: nil,
-               health: %{},
-               logs: %{}
+               health: %HealthCommand{
+                 command: "health-tool",
+                 args: [],
+                 interval_ms: 1_000,
+                 attempt_timeout_ms: 5_000
+               },
+               logs: %Logs{},
+               health_check: %HealthCheck{
+                 command: "health-tool",
+                 args: [],
+                 interval_ms: 1_000,
+                 timeout_ms: 5_000
+               }
              }
     end
 
@@ -437,6 +453,131 @@ defmodule Pretzel.Config.ValidatorTest do
     end
   end
 
+  describe "health and settings validation" do
+    @describetag :settings
+
+    test "requires supported health types and their type-specific fields", %{directory: directory} do
+      for {health, field} <- [
+            {%{}, "type"},
+            {%{"type" => "output", "pattern" => "healthy"}, "type"},
+            {%{"type" => "http"}, "url"},
+            {%{"type" => "tcp"}, "port"},
+            {%{"type" => "command"}, "command"}
+          ] do
+        document = put_in(valid_document(), ["processes", Access.at(0), "health"], health)
+        assert_error(Validator.validate(document, @path, directory), field, "web")
+      end
+    end
+
+    test "rejects unknown and type-inapplicable health fields deterministically", %{
+      directory: directory
+    } do
+      health = %{
+        "type" => "command",
+        "command" => "check",
+        "url" => "http://localhost",
+        "zeta" => true,
+        "alpha" => true
+      }
+
+      document = put_in(valid_document(), ["processes", Access.at(0), "health"], health)
+      error = assert_error(Validator.validate(document, @path, directory), "alpha", "web")
+      assert error.message =~ "health"
+    end
+
+    test "validates health status, port, arguments, and durations", %{directory: directory} do
+      invalid_values = [
+        {%{"type" => "http", "url" => "http://localhost", "statuses" => [200, 200]}, "statuses"},
+        {%{"type" => "http", "url" => "http://localhost", "statuses" => [99]}, "statuses"},
+        {%{"type" => "tcp", "port" => 0}, "port"},
+        {%{"type" => "tcp", "port" => 65_536}, "port"},
+        {%{"type" => "command", "command" => "check", "args" => [1]}, "args"},
+        {%{"type" => "command", "command" => "check", "interval" => "0s"}, "interval"},
+        {%{"type" => "command", "command" => "check", "attempt_timeout" => "1d"},
+         "attempt_timeout"}
+      ]
+
+      for {health, field} <- invalid_values do
+        document = put_in(valid_document(), ["processes", Access.at(0), "health"], health)
+        assert_error(Validator.validate(document, @path, directory), field, "web")
+      end
+    end
+
+    test "rejects unknown global settings in lexical order", %{directory: directory} do
+      for settings <- [
+            %{"zeta" => true, "alpha" => true},
+            %{"logs" => %{"zeta" => true, "alpha" => true}},
+            %{"tui" => %{"zeta" => true, "alpha" => true}}
+          ] do
+        document = %{"version" => 1, "processes" => [], "settings" => settings}
+        assert_error(Validator.validate_config(document, @path, directory), "alpha")
+      end
+    end
+
+    test "validates global log values and bounds", %{directory: directory} do
+      for {field, value} <- [
+            {"format", "yaml"},
+            {"format", 1},
+            {"time_retention", "0s"},
+            {"time_retention", 1_000},
+            {"time_retention", "4294967296ms"},
+            {"line_retention", 0},
+            {"line_retention", 1.5},
+            {"max_line_bytes", 0},
+            {"max_line_bytes", 65_537}
+          ] do
+        document = settings_document(%{"logs" => %{field => value}})
+        assert_error(Validator.validate_config(document, @path, directory), field)
+      end
+    end
+
+    test "validates process log overrides before producing effective settings", %{
+      directory: directory
+    } do
+      for {field, value} <- [
+            {"format", "yaml"},
+            {"time_retention", "0s"},
+            {"line_retention", 0},
+            {"unexpected", true}
+          ] do
+        document =
+          put_in(valid_document(), ["processes", Access.at(0), "logs"], %{field => value})
+
+        assert_error(Validator.validate(document, @path, directory), field, "web")
+      end
+
+      document =
+        put_in(
+          valid_document(),
+          ["processes", Access.at(0), "logs"],
+          %{"max_line_bytes" => 32_768}
+        )
+
+      error =
+        assert_error(Validator.validate(document, @path, directory), "max_line_bytes", "web")
+
+      assert error.message =~ "unknown field"
+    end
+
+    test "accepts the documented default alias and every Elui built-in theme", %{
+      directory: directory
+    } do
+      for theme <- ["default", "dark", "light", "high-contrast"] do
+        document = settings_document(%{"tui" => %{"theme" => theme}})
+
+        assert {:ok, %{settings: %Settings{tui: %Tui{theme: ^theme}}}} =
+                 Validator.validate_config(document, @path, directory)
+      end
+    end
+
+    test "rejects unknown TUI themes and non-string values", %{directory: directory} do
+      for theme <- ["solarized", 1] do
+        document = settings_document(%{"tui" => %{"theme" => theme}})
+        assert_error(Validator.validate_config(document, @path, directory), "theme")
+      end
+    end
+  end
+
   describe "parse_duration/2" do
     test "accepts millisecond through hour units for timers and days only for retention" do
       assert {:ok, 1} = Validator.parse_duration("1ms", :timer)
@@ -467,6 +608,10 @@ defmodule Pretzel.Config.ValidatorTest do
       "version" => 1,
       "processes" => [%{"name" => "web", "command" => "mix", "ready" => ready}]
     }
+  end
+
+  defp settings_document(settings) do
+    %{"version" => 1, "processes" => [], "settings" => settings}
   end
 
   defp process_document(name),

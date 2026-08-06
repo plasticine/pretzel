@@ -4,11 +4,12 @@ defmodule Pretzel.Config.Validator do
   alias Pretzel.Config.HealthCheck
   alias Pretzel.Config.Process
   alias Pretzel.Config.ReadyCheck
-  alias Pretzel.Config.ReadyCheck.Command
+  alias Pretzel.Config.ReadyCheck.Command, as: ReadyCommand
   alias Pretzel.Config.ReadyCheck.Delay
   alias Pretzel.Config.ReadyCheck.Http
   alias Pretzel.Config.ReadyCheck.Output
   alias Pretzel.Config.ReadyCheck.Tcp
+  alias Pretzel.Config.Settings
   alias Pretzel.DependencyGraph
   alias Pretzel.Error
 
@@ -30,22 +31,35 @@ defmodule Pretzel.Config.Validator do
           | :retention_only_unit
           | :outside_timer_range
 
+  @type validated_config :: %{processes: [Process.t()], settings: Settings.t()}
+
   @spec validate(term(), Path.t(), Path.t()) :: {:ok, [Process.t()]} | {:error, Error.t()}
-  def validate(document, path, directory)
+  def validate(document, path, directory) do
+    case validate_config(document, path, directory) do
+      {:ok, %{processes: processes}} -> {:ok, processes}
+      {:error, %Error{}} = error -> error
+    end
+  end
+
+  @doc false
+  @spec validate_config(term(), Path.t(), Path.t()) ::
+          {:ok, validated_config()} | {:error, Error.t()}
+  def validate_config(document, path, directory)
       when is_map(document) and is_binary(path) and is_binary(directory) do
     with :ok <- known_fields(document, @top_fields, path, nil, "top-level configuration"),
          {:ok, version} <- required(document, "version", path, nil, "top-level configuration"),
          :ok <- version(version, path),
-         {:ok, processes} <- required(document, "processes", path, nil, "top-level configuration"),
-         :ok <- process_array(processes, path),
-         :ok <- optional_table(document, "settings", path, nil, "top-level configuration"),
-         {:ok, processes} <- processes(processes, path, directory),
+         {:ok, raw_processes} <-
+           required(document, "processes", path, nil, "top-level configuration"),
+         :ok <- process_array(raw_processes, path),
+         {:ok, settings} <- Settings.decode(document, path),
+         {:ok, processes} <- processes(raw_processes, path, directory, settings.logs),
          :ok <- dependency_graph(processes, path) do
-      {:ok, processes}
+      {:ok, %{processes: processes, settings: settings}}
     end
   end
 
-  def validate(_document, path, _directory) when is_binary(path) do
+  def validate_config(_document, path, _directory) when is_binary(path) do
     error(
       path,
       nil,
@@ -108,11 +122,11 @@ defmodule Pretzel.Config.Validator do
     )
   end
 
-  defp processes(processes, path, directory) do
+  defp processes(processes, path, directory, global_logs) do
     processes
     |> Enum.with_index()
     |> Enum.reduce_while({:ok, [], MapSet.new()}, fn {raw, index}, {:ok, decoded, names} ->
-      case process(raw, index, path, directory) do
+      case process(raw, index, path, directory, global_logs) do
         {:ok, %Process{name: name} = process} ->
           if MapSet.member?(names, name) do
             {:halt,
@@ -137,7 +151,7 @@ defmodule Pretzel.Config.Validator do
     end
   end
 
-  defp process(raw, index, path, _directory) when not is_map(raw) do
+  defp process(raw, index, path, _directory, _global_logs) when not is_map(raw) do
     error(
       path,
       nil,
@@ -147,7 +161,7 @@ defmodule Pretzel.Config.Validator do
     )
   end
 
-  defp process(raw, index, path, directory) do
+  defp process(raw, index, path, directory, global_logs) do
     process_name = known_process_name(raw)
     scope = "process at index #{index}"
 
@@ -163,9 +177,9 @@ defmodule Pretzel.Config.Validator do
          :ok <- environment_overlap(env, unset_env, path, name),
          {:ok, depends_on} <- utf8_string_list(raw, "depends_on", [], path, name),
          {:ok, ready} <- readiness(raw, path, name, scope),
-         {:ok, health} <- optional_table_value(raw, "health", path, name, scope),
-         {:ok, logs} <- optional_table_value(raw, "logs", path, name, scope),
-         health_check = runtime_health_check(health) do
+         {:ok, health} <- health(raw, path, name, scope),
+         {:ok, logs} <- Settings.effective_logs(raw, global_logs, path, name),
+         health_check = HealthCheck.runtime_bridge(health) do
       {:ok,
        %Process{
          name: name,
@@ -563,7 +577,7 @@ defmodule Pretzel.Config.Validator do
          {:ok, attempt_timeout_ms} <-
            duration_field(check, "attempt_timeout", "5s", path, process, scope) do
       {:ok,
-       %Command{
+       %ReadyCommand{
          command: command,
          args: args,
          interval_ms: interval_ms,
@@ -710,57 +724,21 @@ defmodule Pretzel.Config.Validator do
     end
   end
 
-  # The prototype stack still runs command health checks. Keep that runtime green
-  # until V1-09 replaces this bridge with the complete typed health schema.
-  defp runtime_health_check(
-         %{
-           "type" => "command",
-           "command" => command
-         } = health
-       )
-       when is_binary(command) do
-    args = Map.get(health, "args", [])
-
-    with true <- command != "" and String.valid?(command),
-         true <- is_list(args) and Enum.all?(args, &(is_binary(&1) and String.valid?(&1))),
-         {:ok, interval_ms} <- parse_duration(Map.get(health, "interval", "1s"), :timer),
-         {:ok, timeout_ms} <-
-           parse_duration(Map.get(health, "attempt_timeout", "5s"), :timer) do
-      %HealthCheck{
-        command: command,
-        args: args,
-        interval_ms: interval_ms,
-        timeout_ms: timeout_ms
-      }
-    else
-      _invalid_or_deferred -> nil
-    end
-  end
-
-  defp runtime_health_check(_health), do: nil
-
-  defp optional_table(document, field, path, process, scope) do
-    case optional_table_value(document, field, path, process, scope) do
-      {:ok, _value} -> :ok
-      {:error, %Error{}} = error -> error
-    end
-  end
-
-  defp optional_table_value(document, field, path, process, scope) do
-    case Map.fetch(document, field) do
+  defp health(document, path, process, scope) do
+    case Map.fetch(document, "health") do
       :error ->
         {:ok, nil}
 
-      {:ok, value} when is_map(value) ->
-        {:ok, value}
+      {:ok, health} when is_map(health) ->
+        HealthCheck.decode(health, path, process)
 
       {:ok, _value} ->
         error(
           path,
           process,
-          field,
-          "#{scope} field #{inspect(field)} must be a table",
-          "Define #{field} as a TOML table or remove it."
+          "health",
+          "#{scope} field \"health\" must be a table",
+          "Define health as a TOML table or remove it."
         )
     end
   end

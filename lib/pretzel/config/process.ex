@@ -8,6 +8,7 @@ defmodule Pretzel.Config.Process do
 
   alias Pretzel.Config.HealthCheck
   alias Pretzel.Config.ReadyCheck
+  alias Pretzel.Config.Settings
 
   @enforce_keys [:name, :command, :cwd]
   defstruct name: nil,
@@ -31,8 +32,8 @@ defmodule Pretzel.Config.Process do
           unset_env: [binary()],
           depends_on: [String.t()],
           ready: ReadyCheck.t() | nil,
-          health: map() | nil,
-          logs: map() | nil,
-          health_check: HealthCheck.t() | nil
+          health: HealthCheck.t() | nil,
+          logs: Settings.Logs.t() | nil,
+          health_check: HealthCheck.runtime_command() | nil
         }
 end
