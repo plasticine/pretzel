@@ -15,6 +15,21 @@ defmodule Pretzel.Application do
     ]
 
     opts = [strategy: :one_for_one, name: Pretzel.Supervisor]
-    Supervisor.start_link(children, opts)
+
+    with {:ok, supervisor} <- Supervisor.start_link(children, opts) do
+      run_native_spike()
+      {:ok, supervisor}
+    end
+  end
+
+  # Phase 1 release-gate scaffolding. A Burrito artifact boots with
+  # `-s elixir start_cli`, which halts the runtime when the boot sequence
+  # completes, so a concurrent task never reports its result. The spike runs after
+  # supervision starts and then halts with its own status. Task V1-41 replaces this
+  # with the supervised CLI runner.
+  defp run_native_spike do
+    if Pretzel.Release.NativeSpike.enabled?() do
+      Pretzel.Release.NativeSpike.run_and_halt()
+    end
   end
 end
