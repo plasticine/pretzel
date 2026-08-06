@@ -1,13 +1,14 @@
 defmodule Pretzel.DependencyGraph do
   @moduledoc """
-  Validates and queries the static process dependency graph.
+  Stores and queries one immutable process dependency graph.
 
-  Build a graph from declaration-ordered process records after field-level config
-  validation. Lifecycle queries preserve declaration order when several nodes are
-  eligible at the same point.
+  Build the graph once from declaration-ordered process records. Lifecycle queries
+  use only the stored adjacency maps and preserve declaration order when several
+  nodes are eligible at the same point.
   """
 
   alias Pretzel.Config.Process
+  alias Pretzel.DependencyGraph.Validator
 
   @enforce_keys [:dependencies, :dependants, :topological_order]
   defstruct [:dependencies, :dependants, :topological_order]
@@ -18,32 +19,20 @@ defmodule Pretzel.DependencyGraph do
             topological_order: [String.t()]
           }
 
-  @type validation_error ::
-          {:duplicate_process, String.t()}
-          | {:duplicate_dependency, String.t(), String.t()}
-          | {:missing_dependency, String.t(), String.t()}
-          | {:self_dependency, String.t()}
-          | {:cycle, [String.t()]}
-          | {:dependency_without_readiness, String.t(), String.t()}
+  @type validation_error :: Validator.validation_error()
 
   @doc """
   Builds a validated graph from declaration-ordered process records.
 
-  Validation errors identify the process names needed to produce a config error
-  at the loading boundary. The returned graph contains no process state.
+  Validation errors identify the process names needed to produce a configuration
+  error at the loading boundary. The returned graph contains no process state.
   """
   @spec new([Process.t()]) :: {:ok, t()} | {:error, validation_error()}
   def new(processes) when is_list(processes) do
-    with :ok <- validate_unique_process_names(processes),
-         :ok <- validate_unique_dependencies(processes),
-         names = Enum.map(processes, & &1.name),
-         name_set = MapSet.new(names),
-         :ok <- validate_dependency_targets(processes, name_set),
-         :ok <- validate_self_dependencies(processes),
-         dependencies = Map.new(processes, &{&1.name, &1.depends_on}),
-         nil <- find_cycle(names, dependencies),
-         dependants = build_dependants(names, processes),
-         :ok <- validate_dependency_readiness(processes, dependants) do
+    with :ok <- Validator.validate(processes) do
+      names = Enum.map(processes, & &1.name)
+      dependencies = Map.new(processes, &{&1.name, &1.depends_on})
+      dependants = build_dependants(names, processes)
       positions = names |> Enum.with_index() |> Map.new()
       topological_order = stable_topological_order(names, dependencies, dependants, positions)
 
@@ -53,9 +42,6 @@ defmodule Pretzel.DependencyGraph do
          dependants: dependants,
          topological_order: topological_order
        }}
-    else
-      {:error, _reason} = error -> error
-      cycle when is_list(cycle) -> {:error, {:cycle, cycle}}
     end
   end
 
@@ -70,6 +56,22 @@ defmodule Pretzel.DependencyGraph do
   """
   @spec shutdown_order(t()) :: [String.t()]
   def shutdown_order(%__MODULE__{topological_order: order}), do: Enum.reverse(order)
+
+  @doc """
+  Returns the direct dependencies of one process in declaration order.
+  """
+  @spec dependencies(t(), String.t()) :: [String.t()]
+  def dependencies(%__MODULE__{dependencies: dependencies}, name) when is_binary(name) do
+    Map.fetch!(dependencies, name)
+  end
+
+  @doc """
+  Returns the direct dependants of one process in declaration order.
+  """
+  @spec dependants(t(), String.t()) :: [String.t()]
+  def dependants(%__MODULE__{dependants: dependants}, name) when is_binary(name) do
+    Map.fetch!(dependants, name)
+  end
 
   @doc """
   Returns a process and its transitive dependencies in startup order.
@@ -93,65 +95,6 @@ defmodule Pretzel.DependencyGraph do
     Enum.filter(shutdown_order(graph), &Map.has_key?(required, &1))
   end
 
-  defp validate_unique_process_names(processes) do
-    case find_duplicate(Enum.map(processes, & &1.name)) do
-      nil -> :ok
-      name -> {:error, {:duplicate_process, name}}
-    end
-  end
-
-  defp validate_unique_dependencies(processes) do
-    Enum.find_value(processes, :ok, fn process ->
-      case find_duplicate(process.depends_on) do
-        nil -> false
-        dependency -> {:error, {:duplicate_dependency, process.name, dependency}}
-      end
-    end)
-  end
-
-  defp validate_dependency_targets(processes, names) do
-    Enum.find_value(processes, :ok, fn process ->
-      case Enum.find(process.depends_on, &(not MapSet.member?(names, &1))) do
-        nil -> false
-        dependency -> {:error, {:missing_dependency, process.name, dependency}}
-      end
-    end)
-  end
-
-  defp validate_self_dependencies(processes) do
-    case Enum.find(processes, &(&1.name in &1.depends_on)) do
-      nil -> :ok
-      process -> {:error, {:self_dependency, process.name}}
-    end
-  end
-
-  defp validate_dependency_readiness(processes, dependants) do
-    case Enum.find(processes, fn process ->
-           is_nil(process.ready) and Map.fetch!(dependants, process.name) != []
-         end) do
-      nil ->
-        :ok
-
-      process ->
-        [dependant | _rest] = Map.fetch!(dependants, process.name)
-        {:error, {:dependency_without_readiness, process.name, dependant}}
-    end
-  end
-
-  defp find_duplicate(values) do
-    Enum.reduce_while(values, MapSet.new(), fn value, seen ->
-      if MapSet.member?(seen, value) do
-        {:halt, value}
-      else
-        {:cont, MapSet.put(seen, value)}
-      end
-    end)
-    |> case do
-      %MapSet{} -> nil
-      duplicate -> duplicate
-    end
-  end
-
   defp build_dependants(names, processes) do
     dependants = Map.new(names, &{&1, []})
 
@@ -162,53 +105,6 @@ defmodule Pretzel.DependencyGraph do
       end)
     end)
     |> Map.new(fn {name, names} -> {name, Enum.reverse(names)} end)
-  end
-
-  defp find_cycle(names, dependencies) do
-    Enum.reduce_while(names, %{}, fn name, states ->
-      case visit(name, dependencies, states, []) do
-        {:ok, updated_states} -> {:cont, updated_states}
-        {:cycle, cycle} -> {:halt, cycle}
-      end
-    end)
-    |> case do
-      states when is_map(states) -> nil
-      cycle -> cycle
-    end
-  end
-
-  defp visit(name, dependencies, states, path) do
-    case Map.get(states, name) do
-      :visited ->
-        {:ok, states}
-
-      nil ->
-        states = Map.put(states, name, :visiting)
-        path = path ++ [name]
-
-        dependencies
-        |> Map.fetch!(name)
-        |> Enum.reduce_while({:ok, states}, fn dependency, {:ok, current_states} ->
-          case Map.get(current_states, dependency) do
-            :visiting ->
-              cycle = Enum.drop_while(path, &(&1 != dependency)) ++ [dependency]
-              {:halt, {:cycle, cycle}}
-
-            :visited ->
-              {:cont, {:ok, current_states}}
-
-            nil ->
-              case visit(dependency, dependencies, current_states, path) do
-                {:ok, updated_states} -> {:cont, {:ok, updated_states}}
-                {:cycle, cycle} -> {:halt, {:cycle, cycle}}
-              end
-          end
-        end)
-        |> case do
-          {:ok, updated_states} -> {:ok, Map.put(updated_states, name, :visited)}
-          {:cycle, cycle} -> {:cycle, cycle}
-        end
-    end
   end
 
   defp stable_topological_order(names, dependencies, dependants, positions) do

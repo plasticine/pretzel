@@ -89,6 +89,28 @@ defmodule Pretzel.DependencyGraphTest do
     end
   end
 
+  describe "direct adjacency queries" do
+    test "returns direct dependencies and dependants in declaration order" do
+      graph = closure_graph()
+
+      assert DependencyGraph.dependencies(graph, "api") == ["database", "cache"]
+      assert DependencyGraph.dependants(graph, "database") == ["api", "worker"]
+      assert DependencyGraph.dependencies(graph, "metrics") == []
+      assert DependencyGraph.dependants(graph, "metrics") == []
+    end
+
+    test "queries leave the immutable graph unchanged" do
+      graph = closure_graph()
+      original = graph
+
+      _ = DependencyGraph.topological_order(graph)
+      _ = DependencyGraph.dependencies(graph, "api")
+      _ = DependencyGraph.dependant_closure(graph, "database")
+
+      assert graph == original
+    end
+  end
+
   describe "dependency_closure/2" do
     test "returns only transitive dependencies and the target in startup order" do
       graph = closure_graph()
