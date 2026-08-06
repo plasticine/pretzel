@@ -1,0 +1,103 @@
+name: Native package gate
+
+# Runs the packaged MuonTrap and Exqlite spike on each minimum v1 target.
+#
+# Specification section 28 makes macOS arm64 and Linux x86_64 blocking targets.
+# Each job runs on its real operating system and architecture, because an
+# emulated run proves nothing about the claimed target.
+
+on:
+  push:
+    branches:
+      - main
+      # Bootstrap this gate while GitHub's default branch still has no workflows.
+      # Remove this branch after its target-native evidence is recorded.
+      - justin/per-63-v1-05-pass-the-two-target-native-package-gate
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-spike:
+    name: ${{ matrix.target }} on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macos-14 is the arm64 macOS image. Specification section 18.2 claims
+          # macOS 14 or newer.
+          - target: darwin_arm64
+            runner: macos-14
+          # ubuntu-22.04 is the x86_64 Linux image. Specification section 18.2
+          # claims Ubuntu 22.04 LTS or newer.
+          - target: linux_x86_64
+            runner: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record the runner identity
+        run: |
+          echo "runner label: ${{ matrix.runner }}"
+          echo "target:       ${{ matrix.target }}"
+          uname -a
+          echo "arch:         $(uname -m)"
+
+      - name: Install the pinned toolchain
+        uses: jdx/mise-action@v2
+        with:
+          version: 2026.1.0
+          install: true
+          cache: true
+
+      - name: Install dependencies
+        id: dependencies
+        continue-on-error: true
+        run: mise exec -- mix deps.get
+
+      - name: Verify the accepted pins and run the unit tests
+        id: verification
+        continue-on-error: true
+        run: |
+          mise exec -- mix format --check-formatted
+          mise exec -- mix compile --warnings-as-errors
+          mise exec -- mix test
+
+      - name: Run the packaged native spike
+        if: always()
+        env:
+          PRETZEL_DEPENDENCIES_RESULT: ${{ steps.dependencies.outcome }}
+          PRETZEL_REQUIRE_CI: "1"
+          PRETZEL_RUNNER_LABEL: ${{ matrix.runner }}
+          PRETZEL_VERIFICATION_RESULT: ${{ steps.verification.outcome }}
+        run: mise exec -- scripts/release/native_spike.sh ${{ matrix.target }}
+
+
+
+      - name: Upload the gate evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-spike-${{ matrix.target }}
+          path: docs/releases/evidence/native-spike-${{ matrix.target }}.json
+          if-no-files-found: error
+
+  gate:
+    name: Two-target gate
+    if: always()
+    runs-on: ubuntu-22.04
+    needs: native-spike
+    steps:
+      - name: Confirm both minimum targets passed
+        env:
+          MATRIX_RESULT: ${{ needs.native-spike.result }}
+        run: |
+          if [ "$MATRIX_RESULT" != "success" ]; then
+            echo "one or more minimum native targets failed: $MATRIX_RESULT" >&2
+            exit 1
+          fi
+
+          echo "darwin_arm64 and linux_x86_64 passed the packaged native spike"

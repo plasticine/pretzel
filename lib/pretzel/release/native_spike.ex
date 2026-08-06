@@ -22,6 +22,7 @@ defmodule Pretzel.Release.NativeSpike do
   @cleanup_timeout_ms 5_000
   @cleanup_poll_ms 25
   @os_pid_timeout_ms 2_000
+  @child_pid_timeout_ms 2_000
 
   @doc """
   Returns true when the release job requested the native spike.
@@ -178,13 +179,28 @@ defmodule Pretzel.Release.NativeSpike do
         restart: :temporary
       )
 
-    with {:ok, daemon} <- DynamicSupervisor.start_child(Pretzel.ProcessSupervisor, child),
-         {:ok, os_pid} <- await_os_pid(daemon) do
-      _stopped = DynamicSupervisor.terminate_child(Pretzel.ProcessSupervisor, daemon)
-      await_native_exit(os_pid)
-    else
-      {:error, reason} -> {:error, "MuonTrap did not start a managed child: #{inspect(reason)}"}
+    case DynamicSupervisor.start_child(Pretzel.ProcessSupervisor, child) do
+      {:ok, daemon} ->
+        pids =
+          with {:ok, wrapper_pid} <- await_os_pid(daemon),
+               {:ok, managed_pid} <- await_child_os_pid(wrapper_pid) do
+            {:ok, wrapper_pid, managed_pid}
+          end
+
+        _stopped = DynamicSupervisor.terminate_child(Pretzel.ProcessSupervisor, daemon)
+        await_terminated_pids(pids)
+
+      {:error, reason} ->
+        {:error, "MuonTrap did not start a managed child: #{inspect(reason)}"}
     end
+  end
+
+  defp await_terminated_pids({:ok, wrapper_pid, managed_pid}) do
+    with :ok <- await_native_exit(wrapper_pid), do: await_native_exit(managed_pid)
+  end
+
+  defp await_terminated_pids({:error, reason}) do
+    {:error, "MuonTrap did not expose its managed child: #{inspect(reason)}"}
   end
 
   defp await_os_pid(daemon) do
@@ -206,6 +222,41 @@ defmodule Pretzel.Release.NativeSpike do
     end
   catch
     :exit, reason -> {:error, "the MuonTrap daemon stopped: #{inspect(reason)}"}
+  end
+
+  defp await_child_os_pid(wrapper_pid) do
+    case System.find_executable("pgrep") do
+      nil ->
+        {:error, "the pgrep executable is required to observe the managed child"}
+
+      pgrep ->
+        await_child_os_pid(
+          pgrep,
+          wrapper_pid,
+          System.monotonic_time(:millisecond) + @child_pid_timeout_ms
+        )
+    end
+  end
+
+  defp await_child_os_pid(pgrep, wrapper_pid, deadline) do
+    {output, status} =
+      System.cmd(pgrep, ["-P", Integer.to_string(wrapper_pid)], stderr_to_stdout: true)
+
+    case {status, Integer.parse(String.trim(output))} do
+      {0, {managed_pid, _rest}} ->
+        {:ok, managed_pid}
+
+      {1, _no_child} ->
+        if System.monotonic_time(:millisecond) < deadline do
+          Process.sleep(@cleanup_poll_ms)
+          await_child_os_pid(pgrep, wrapper_pid, deadline)
+        else
+          {:error, "MuonTrap reported no managed child pid"}
+        end
+
+      {status, _output} ->
+        {:error, "pgrep exited with status #{status}"}
+    end
   end
 
   defp await_native_exit(os_pid) do
@@ -348,8 +399,11 @@ defmodule Pretzel.Release.NativeSpike do
       "os" => Atom.to_string(os),
       "architecture" => List.to_string(:erlang.system_info(:system_architecture)),
       "elixir" => System.version(),
+      "erlang" => List.to_string(:erlang.system_info(:system_version)),
+      "erts" => List.to_string(:erlang.system_info(:version)),
       "otp" => List.to_string(:erlang.system_info(:otp_release)),
       "burrito" => application_version(:burrito),
+      "elui" => application_version(:elui),
       "exqlite" => application_version(:exqlite),
       "muontrap" => application_version(:muontrap)
     }

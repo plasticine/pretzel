@@ -153,8 +153,12 @@ defmodule Pretzel.Release.NativeSpikeTest do
                List.to_string(:erlang.system_info(:system_architecture))
 
       assert environment["elixir"] == System.version()
+      assert environment["erlang"] == List.to_string(:erlang.system_info(:system_version))
+      assert environment["erts"] == List.to_string(:erlang.system_info(:version))
       assert environment["otp"] == List.to_string(:erlang.system_info(:otp_release))
       assert environment["os"] == "darwin" or environment["os"] == "linux"
+      assert environment["burrito"] == "1.6.0"
+      assert environment["elui"] == "0.1.0"
       assert environment["muontrap"] == "2.0.0-rc.1"
       assert environment["exqlite"] == "0.39.0"
     end
