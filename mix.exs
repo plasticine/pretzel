@@ -22,9 +22,11 @@ defmodule Pretzel.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:elui, github: "douglascorrea/elui"},
-      {:burrito, "~> 1.5"},
-      {:muontrap, "~> 2.0.0-rc.1"}
+      {:elui, github: "douglascorrea/elui", ref: "2e950b3f862efea1bb08232bc7031d1812023bc4"},
+      {:burrito, "1.6.0"},
+      {:exqlite, "0.39.0"},
+      {:muontrap, "2.0.0-rc.1"},
+      {:toml, "0.7.0"}
     ]
   end
 end
