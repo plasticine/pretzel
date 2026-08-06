@@ -24,8 +24,8 @@ defmodule PretzelTest do
   end
 
   test "the top-level module is the supported stack boundary", %{tmp_dir: tmp_dir} do
-    path = Path.join(tmp_dir, "pretzel.exs")
-    File.write!(path, inspect(%{processes: []}, pretty: true))
+    path = Path.join(tmp_dir, "pretzel.toml")
+    File.write!(path, "version = 1\nprocesses = []\n")
 
     assert :ok = Pretzel.load(path)
     assert Pretzel.snapshot() == %{path: Path.expand(path), processes: []}
@@ -44,7 +44,7 @@ defmodule PretzelTest do
   test "load returns actionable validation errors through the public boundary", %{
     tmp_dir: tmp_dir
   } do
-    path = Path.join(tmp_dir, "missing.exs")
+    path = Path.join(tmp_dir, "missing.toml")
 
     assert {:error, %Error{} = error} = Pretzel.load(path)
     assert error.path == Path.expand(path)

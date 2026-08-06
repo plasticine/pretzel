@@ -1,0 +1,64 @@
+version = 1
+
+[[processes]]
+name = "demo-alpha"
+command = "elixir"
+args = ["services/demo_service.exs", "health-gated", "700"]
+cwd = "."
+
+[processes.env]
+PRETZEL_DEMO_NAME = "alpha"
+
+[processes.ready]
+timeout = "30s"
+
+[[processes.ready.checks]]
+type = "command"
+command = "elixir"
+args = ["services/health_check.exs"]
+interval = "300ms"
+attempt_timeout = "3s"
+
+[processes.health]
+type = "command"
+command = "elixir"
+args = ["services/health_check.exs"]
+interval = "300ms"
+attempt_timeout = "3s"
+
+[[processes]]
+name = "demo-beta"
+command = "elixir"
+args = ["services/demo_service.exs", "health-gated", "700"]
+cwd = "."
+depends_on = ["demo-alpha"]
+
+[processes.env]
+PRETZEL_DEMO_NAME = "beta"
+
+[processes.ready]
+timeout = "30s"
+
+[[processes.ready.checks]]
+type = "command"
+command = "elixir"
+args = ["services/health_check.exs"]
+interval = "300ms"
+attempt_timeout = "3s"
+
+[processes.health]
+type = "command"
+command = "elixir"
+args = ["services/health_check.exs"]
+interval = "300ms"
+attempt_timeout = "3s"
+
+[[processes]]
+name = "demo-worker"
+command = "elixir"
+args = ["services/demo_service.exs", "immediate"]
+cwd = "."
+depends_on = ["demo-beta"]
+
+[processes.env]
+PRETZEL_DEMO_NAME = "worker"

@@ -24,7 +24,7 @@ defmodule Pretzel.DependencyGraph do
           | {:missing_dependency, String.t(), String.t()}
           | {:self_dependency, String.t()}
           | {:cycle, [String.t()]}
-          | {:dependency_without_health_check, String.t(), String.t()}
+          | {:dependency_without_readiness, String.t(), String.t()}
 
   @doc """
   Builds a validated graph from declaration-ordered process records.
@@ -43,7 +43,7 @@ defmodule Pretzel.DependencyGraph do
          dependencies = Map.new(processes, &{&1.name, &1.depends_on}),
          nil <- find_cycle(names, dependencies),
          dependants = build_dependants(names, processes),
-         :ok <- validate_dependency_health(processes, dependants) do
+         :ok <- validate_dependency_readiness(processes, dependants) do
       positions = names |> Enum.with_index() |> Map.new()
       topological_order = stable_topological_order(names, dependencies, dependants, positions)
 
@@ -125,16 +125,16 @@ defmodule Pretzel.DependencyGraph do
     end
   end
 
-  defp validate_dependency_health(processes, dependants) do
+  defp validate_dependency_readiness(processes, dependants) do
     case Enum.find(processes, fn process ->
-           is_nil(process.health_check) and Map.fetch!(dependants, process.name) != []
+           is_nil(process.ready) and Map.fetch!(dependants, process.name) != []
          end) do
       nil ->
         :ok
 
       process ->
         [dependant | _rest] = Map.fetch!(dependants, process.name)
-        {:error, {:dependency_without_health_check, process.name, dependant}}
+        {:error, {:dependency_without_readiness, process.name, dependant}}
     end
   end
 

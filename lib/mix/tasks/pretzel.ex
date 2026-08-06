@@ -5,9 +5,9 @@ defmodule Mix.Tasks.Pretzel do
   Loads a trusted Pretzel config, starts its processes, and opens the TUI.
 
       mix pretzel
-      mix pretzel --config examples/pretzel.exs
+      mix pretzel --config examples/pretzel.toml
 
-  The config defaults to `./pretzel.exs`. Unknown options and positional
+  The config defaults to `./pretzel.toml`. Unknown options and positional
   arguments are rejected before the application or terminal starts.
   """
 
@@ -15,7 +15,7 @@ defmodule Mix.Tasks.Pretzel do
 
   alias Pretzel.Error
 
-  @default_config "./pretzel.exs"
+  @default_config "./pretzel.toml"
   @switches [config: :string]
   @usage "mix pretzel [--config PATH]"
 

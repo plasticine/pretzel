@@ -14,7 +14,11 @@ defmodule Pretzel.Config.Process do
             args: [],
             cwd: nil,
             env: %{},
+            unset_env: [],
             depends_on: [],
+            ready: nil,
+            health: nil,
+            logs: nil,
             health_check: nil
 
   @type t :: %__MODULE__{
@@ -22,8 +26,12 @@ defmodule Pretzel.Config.Process do
           command: String.t(),
           args: [String.t()],
           cwd: String.t(),
-          env: %{String.t() => String.t() | nil},
+          env: %{binary() => binary()},
+          unset_env: [binary()],
           depends_on: [String.t()],
+          ready: map() | nil,
+          health: map() | nil,
+          logs: map() | nil,
           health_check: HealthCheck.t() | nil
         }
 end

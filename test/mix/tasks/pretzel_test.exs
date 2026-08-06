@@ -36,10 +36,10 @@ defmodule Mix.Tasks.PretzelTest do
   end
 
   test "parses the default and explicit config paths" do
-    assert {:ok, "./pretzel.exs"} = Mix.Tasks.Pretzel.parse_args([])
+    assert {:ok, "./pretzel.toml"} = Mix.Tasks.Pretzel.parse_args([])
 
-    assert {:ok, "examples/pretzel.exs"} =
-             Mix.Tasks.Pretzel.parse_args(["--config", "examples/pretzel.exs"])
+    assert {:ok, "examples/pretzel.toml"} =
+             Mix.Tasks.Pretzel.parse_args(["--config", "examples/pretzel.toml"])
   end
 
   test "rejects unknown options, missing option values, and positional arguments actionably" do
@@ -51,7 +51,7 @@ defmodule Mix.Tasks.PretzelTest do
     assert missing =~ "--config"
     assert missing =~ "PATH"
 
-    assert {:error, positional} = Mix.Tasks.Pretzel.parse_args(["pretzel.exs"])
+    assert {:error, positional} = Mix.Tasks.Pretzel.parse_args(["pretzel.toml"])
     assert positional =~ "unexpected positional argument"
     assert positional =~ "--config"
   end
@@ -89,7 +89,7 @@ defmodule Mix.Tasks.PretzelTest do
 
     assert events() == [
              :ensure_started,
-             {:load, "./pretzel.exs"},
+             {:load, "./pretzel.toml"},
              :start_all,
              :runner,
              :shutdown
@@ -98,29 +98,29 @@ defmodule Mix.Tasks.PretzelTest do
 
   test "an explicit config path is loaded before the runner" do
     assert :ok =
-             Mix.Tasks.Pretzel.run(["--config", "custom.exs"],
+             Mix.Tasks.Pretzel.run(["--config", "custom.toml"],
                ensure_started: fn -> :ok end,
                boundary: FakeBoundary,
                runner: fn -> record(:runner) end
              )
 
-    assert events() == [{:load, "custom.exs"}, :start_all, :runner, :shutdown]
+    assert events() == [{:load, "custom.toml"}, :start_all, :runner, :shutdown]
   end
 
   test "invalid config raises actionably before start-all, raw input, or shutdown" do
     error = %Error{
-      message: "/workspace/bad.exs: expected a process list. Return %{processes: [...]}",
-      path: "/workspace/bad.exs",
+      message: "/workspace/bad.toml: expected a process array. Define processes = []",
+      path: "/workspace/bad.toml",
       process: nil,
-      field: :processes,
-      correction: "Return %{processes: [...]}"
+      field: "processes",
+      correction: "Define processes = []"
     }
 
     Process.put({FakeBoundary, :load_result}, {:error, error})
 
     exception =
       assert_raise Mix.Error, fn ->
-        Mix.Tasks.Pretzel.run(["--config", "/workspace/bad.exs"],
+        Mix.Tasks.Pretzel.run(["--config", "/workspace/bad.toml"],
           ensure_started: fn ->
             record(:ensure_started)
             :ok
@@ -130,9 +130,9 @@ defmodule Mix.Tasks.PretzelTest do
         )
       end
 
-    assert Exception.message(exception) =~ "/workspace/bad.exs"
-    assert Exception.message(exception) =~ "Return %{processes: [...]}"
-    assert events() == [:ensure_started, {:load, "/workspace/bad.exs"}]
+    assert Exception.message(exception) =~ "/workspace/bad.toml"
+    assert Exception.message(exception) =~ "Define processes = []"
+    assert events() == [:ensure_started, {:load, "/workspace/bad.toml"}]
   end
 
   test "shutdown runs when the TUI runner raises" do
@@ -147,13 +147,13 @@ defmodule Mix.Tasks.PretzelTest do
       )
     end
 
-    assert events() == [{:load, "./pretzel.exs"}, :start_all, :runner, :shutdown]
+    assert events() == [{:load, "./pretzel.toml"}, :start_all, :runner, :shutdown]
   end
 
   test "a recoverable start-all error skips the runner and still shuts down" do
     error = %Error{
       message: "no stack is loaded",
-      path: "./pretzel.exs",
+      path: "./pretzel.toml",
       process: nil,
       field: nil,
       correction: "load a stack"
@@ -169,7 +169,7 @@ defmodule Mix.Tasks.PretzelTest do
       )
     end
 
-    assert events() == [{:load, "./pretzel.exs"}, :start_all, :shutdown]
+    assert events() == [{:load, "./pretzel.toml"}, :start_all, :shutdown]
   end
 
   defp events, do: Process.get({FakeBoundary, :events}, [])

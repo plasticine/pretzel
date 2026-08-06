@@ -43,84 +43,66 @@ mix deps.get
 Run the portable three-process example:
 
 ```sh
-mix pretzel --config examples/pretzel.exs
+mix pretzel --config examples/pretzel.toml
 ```
 
 Pretzel loads the configuration, starts eligible processes, and opens the TUI. Press `q` or Escape to stop the stack and quit.
 
-Without `--config`, Pretzel loads `./pretzel.exs`:
+Without `--config`, Pretzel loads `./pretzel.toml`:
 
 ```sh
 mix pretzel
 ```
 
-## Security warning
+## Security
 
-**WARNING:** Load configuration files only from projects that you trust.
+Pretzel parses TOML data. It does not evaluate project code.
 
-Pretzel evaluates the file with `Code.eval_file/2`. The file runs arbitrary Elixir code with the same user privileges as Pretzel.
+A configuration file still gives command-execution intent to Pretzel. Load configuration files only from projects that you trust.
 
-Validation protects Pretzel runtime rules. It does not sandbox the file or protect the host from malicious code.
-
-**CAUTION:** Do not put secrets in the configuration environment map. An unexpected MuonTrap or OTP crash report can include command options.
+**CAUTION:** Do not put secrets in the environment table. A MuonTrap or OTP crash report can include command options.
 
 ## Configuration contract
 
-The final expression in `pretzel.exs` must return this map shape:
+`pretzel.toml` contains version `1` and an ordered array of process tables:
 
-```elixir
-%{
-  processes: [
-    %{
-      name: "service",
-      command: "/path/to/executable",
-      args: ["first-argument"],
-      cwd: ".",
-      env: %{"NAME" => "value", "UNSET_ME" => nil},
-      depends_on: ["dependency"],
-      health_check: %{
-        command: "/path/to/health-check",
-        args: ["first-argument"],
-        interval_ms: 1_000,
-        timeout_ms: 1_000
-      }
-    }
-  ]
-}
+```toml
+version = 1
+
+[[processes]]
+name = "database"
+command = "postgres"
+
+[processes.ready]
+timeout = "30s"
+
+[[processes.ready.checks]]
+type = "command"
+command = "pg_isready"
+
+[[processes]]
+name = "web"
+command = "server"
+args = ["--port", "4000"]
+cwd = "."
+depends_on = ["database"]
+unset_env = ["DEBUG"]
+
+[processes.env]
+PORT = "4000"
 ```
 
-The top-level `:processes` field is required. Its value is a list in display order.
+Each process requires `name` and `command`. A process with dependants also requires `ready`.
 
-### Process fields
+Relative `cwd` values start at the directory that contains the configuration file. The directory must exist.
 
-| Field | Required | Default | Meaning |
-| --- | --- | --- | --- |
-| `:name` | yes | none | A non-empty unique string. |
-| `:command` | yes | none | An executable name or path as a string. |
-| `:args` | no | `[]` | A list of string arguments. |
-| `:cwd` | no | configuration directory | A directory string. Relative paths start at the configuration directory. |
-| `:env` | no | `%{}` | String keys with string or `nil` values. A value overrides inherited environment data. `nil` unsets a variable. |
-| `:depends_on` | no | `[]` | A list of configured process names. |
-| `:health_check` | no | `nil` | A command health-check map. |
+Use `env` to set string values. Use `unset_env` to remove inherited names. The same name cannot occur in both fields.
 
-### Health-check fields
-
-| Field | Required | Default | Meaning |
-| --- | --- | --- | --- |
-| `:command` | yes | none | An executable name or path as a string. |
-| `:args` | no | `[]` | A list of string arguments. |
-| `:interval_ms` | no | `1_000` | A positive interval, at most `4_294_967_295` ms. |
-| `:timeout_ms` | no | `1_000` | A positive timeout, at most `4_294_967_295` ms. |
-
-A health check inherits its process working directory and environment. Exit status `0` means healthy. Any other result means unhealthy.
-
-Every process that appears in `:depends_on` must have a health check. Pretzel rejects missing targets, self-dependencies, dependency cycles, and invalid fields before startup.
-
-Process names and environment values remain strings. Pretzel does not convert them to atoms.
+See [`docs/v1-spec.md`](docs/v1-spec.md#7-toml-configuration-contract) for all process, readiness, health, log, and TUI fields.
 
 ### No-shell command behavior
 
-Pretzel starts `:command` directly with the exact `:args` list. It does not pass commands through a shell.
+Pretzel starts `command` directly with the exact `args` list. It does not pass commands through a shell.
 
 Shell syntax has no special behavior. Pipes, redirects, `&&`, variable expansion, glob expansion, and command substitution are not available.
 
@@ -128,7 +110,7 @@ Use separate processes and dependencies instead of compound shell commands. Pass
 
 ## Portable example chain
 
-The example uses `System.find_executable("elixir")` and explicit argument lists. It starts three real Elixir OS subprocesses:
+The example uses the `elixir` executable and explicit argument lists. It starts three real Elixir OS subprocesses:
 
 ```text
 demo-alpha (healthy) -> demo-beta (healthy) -> demo-worker (running)
@@ -140,9 +122,9 @@ demo-alpha (healthy) -> demo-beta (healthy) -> demo-worker (running)
 4. `demo-beta` follows the same sequence after `demo-alpha` becomes healthy.
 5. `demo-worker` starts only after `demo-beta` becomes healthy.
 
-Each Pretzel invocation creates a unique directory below the system temporary directory. Old readiness files cannot release a new invocation.
+The example stores temporary state in a `pretzel-demo` directory. Set `PRETZEL_DEMO_STATE_ROOT` to select its parent directory.
 
-The service configuration sets a working directory and environment values. Its health checks inherit both values and make sure that they match.
+The process configuration sets a working directory and environment values. Its health commands inherit both values and validate them.
 
 Each process continuously writes distinct lines to stdout and stderr. The log prefixes are `[demo:alpha:*]`, `[demo:beta:*]`, and `[demo:worker:*]`.
 

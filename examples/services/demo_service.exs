@@ -31,9 +31,9 @@ defmodule Pretzel.Examples.DemoService do
 
   defp load_context! do
     name = fetch_env!("PRETZEL_DEMO_NAME")
-    state_dir = fetch_env!("PRETZEL_DEMO_STATE_DIR")
-    invocation = fetch_env!("PRETZEL_DEMO_INVOCATION")
-    expected_cwd = fetch_env!("PRETZEL_DEMO_CWD")
+    state_dir = state_dir!()
+    invocation = "portable-example"
+    expected_cwd = Path.expand("..", __DIR__)
 
     if File.cwd!() != expected_cwd do
       IO.puts(:stderr, "[demo:#{name}:stderr] cwd mismatch: #{File.cwd!()}")
@@ -56,6 +56,18 @@ defmodule Pretzel.Examples.DemoService do
       {:ok, value} when value != "" -> value
       _missing -> raise "the demo service requires #{key}"
     end
+  end
+
+  defp state_dir! do
+    root =
+      case System.get_env("PRETZEL_DEMO_STATE_ROOT") do
+        value when is_binary(value) and value != "" -> value
+        _missing -> System.tmp_dir!()
+      end
+
+    directory = Path.join(root, "pretzel-demo")
+    File.mkdir_p!(directory)
+    directory
   end
 
   defp initialize(context) do

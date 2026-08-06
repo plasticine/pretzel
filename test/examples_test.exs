@@ -1,7 +1,7 @@
 defmodule Pretzel.ExamplesTest do
   use ExUnit.Case, async: false
 
-  @config_path Path.expand("../examples/pretzel.exs", __DIR__)
+  @config_path Path.expand("../examples/pretzel.toml", __DIR__)
   @eventual_timeout_ms 20_000
 
   setup do
@@ -35,9 +35,9 @@ defmodule Pretzel.ExamplesTest do
     state_root: state_root
   } do
     assert :ok = Pretzel.load(@config_path)
-    state_dir = only_state_directory(state_root)
-
     assert :ok = Pretzel.start_all()
+
+    state_dir = only_state_directory(state_root)
 
     assert_eventually(fn ->
       File.exists?(Path.join(state_dir, "alpha.health-failures")) and

@@ -1,7 +1,6 @@
 defmodule Pretzel.DependencyGraphTest do
   use ExUnit.Case, async: true
 
-  alias Pretzel.Config.HealthCheck
   alias Pretzel.Config.Process
   alias Pretzel.DependencyGraph
 
@@ -14,7 +13,7 @@ defmodule Pretzel.DependencyGraphTest do
 
     test "rejects duplicate dependency names" do
       processes = [
-        healthy_process("database"),
+        ready_process("database"),
         process("web", ["database", "database"])
       ]
 
@@ -30,26 +29,26 @@ defmodule Pretzel.DependencyGraphTest do
     end
 
     test "rejects self-dependencies" do
-      processes = [healthy_process("web", ["web"])]
+      processes = [ready_process("web", ["web"])]
 
       assert {:error, {:self_dependency, "web"}} = DependencyGraph.new(processes)
     end
 
     test "rejects dependency cycles with a deterministic cycle path" do
       processes = [
-        healthy_process("database", ["api"]),
-        healthy_process("api", ["web"]),
-        healthy_process("web", ["database"])
+        ready_process("database", ["api"]),
+        ready_process("api", ["web"]),
+        ready_process("web", ["database"])
       ]
 
       assert {:error, {:cycle, ["database", "api", "web", "database"]}} =
                DependencyGraph.new(processes)
     end
 
-    test "rejects depended-on processes without health checks" do
+    test "rejects depended-on processes without readiness" do
       processes = [process("database"), process("web", ["database"])]
 
-      assert {:error, {:dependency_without_health_check, "database", "web"}} =
+      assert {:error, {:dependency_without_readiness, "database", "web"}} =
                DependencyGraph.new(processes)
     end
   end
@@ -60,7 +59,7 @@ defmodule Pretzel.DependencyGraphTest do
         graph!([
           process("web", ["database"]),
           process("worker", ["database"]),
-          healthy_process("database"),
+          ready_process("database"),
           process("metrics")
         ])
 
@@ -77,7 +76,7 @@ defmodule Pretzel.DependencyGraphTest do
         graph!([
           process("web", ["database"]),
           process("worker", ["database"]),
-          healthy_process("database"),
+          ready_process("database"),
           process("metrics")
         ])
 
@@ -130,9 +129,9 @@ defmodule Pretzel.DependencyGraphTest do
 
   defp closure_graph do
     graph!([
-      healthy_process("database"),
-      healthy_process("cache"),
-      healthy_process("api", ["database", "cache"]),
+      ready_process("database"),
+      ready_process("cache"),
+      ready_process("api", ["database", "cache"]),
       process("worker", ["database"]),
       process("web", ["api"]),
       process("metrics")
@@ -144,17 +143,17 @@ defmodule Pretzel.DependencyGraphTest do
     graph
   end
 
-  defp healthy_process(name, depends_on \\ []) do
-    process(name, depends_on, %HealthCheck{command: "true"})
+  defp ready_process(name, depends_on \\ []) do
+    process(name, depends_on, %{})
   end
 
-  defp process(name, depends_on \\ [], health_check \\ nil) do
+  defp process(name, depends_on \\ [], ready \\ nil) do
     %Process{
       name: name,
       command: "true",
       cwd: ".",
       depends_on: depends_on,
-      health_check: health_check
+      ready: ready
     }
   end
 end

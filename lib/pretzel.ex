@@ -15,10 +15,10 @@ defmodule Pretzel do
   @type snapshot :: Stack.snapshot()
 
   @doc """
-  Loads and validates one trusted Pretzel configuration file.
+  Loads and validates one Pretzel TOML configuration file.
 
   Validation completes before any configured process can start. Returns an
-  actionable error when the file cannot be read, evaluated, or validated.
+  actionable error when the file cannot be read, decoded, or validated.
   """
   @spec load(Path.t()) :: :ok | {:error, Error.t()}
   defdelegate load(path), to: Stack

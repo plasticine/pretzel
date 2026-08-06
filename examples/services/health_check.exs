@@ -14,12 +14,12 @@ defmodule Pretzel.Examples.HealthCheck do
 
   defp load_context! do
     name = fetch_env!("PRETZEL_DEMO_NAME")
-    state_dir = fetch_env!("PRETZEL_DEMO_STATE_DIR")
+    state_dir = state_dir!()
 
     %{
-      expected_cwd: fetch_env!("PRETZEL_DEMO_CWD"),
+      expected_cwd: Path.expand("..", __DIR__),
       failures_path: Path.join(state_dir, "#{name}.health-failures"),
-      invocation: fetch_env!("PRETZEL_DEMO_INVOCATION"),
+      invocation: "portable-example",
       name: name,
       probe_path: Path.join(state_dir, "#{name}.probe"),
       ready_path: Path.join(state_dir, "#{name}.ready")
@@ -35,6 +35,18 @@ defmodule Pretzel.Examples.HealthCheck do
         IO.puts(:stderr, "demo health check requires #{key}")
         System.halt(64)
     end
+  end
+
+  defp state_dir! do
+    root =
+      case System.get_env("PRETZEL_DEMO_STATE_ROOT") do
+        value when is_binary(value) and value != "" -> value
+        _missing -> System.tmp_dir!()
+      end
+
+    directory = Path.join(root, "pretzel-demo")
+    File.mkdir_p!(directory)
+    directory
   end
 
   defp validate_cwd!(context) do

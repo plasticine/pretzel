@@ -109,7 +109,7 @@ defmodule Pretzel.StackTest do
         %{name: "broken"}
       ])
 
-    assert {:error, %Error{process: "broken", field: :command}} = Stack.load(path)
+    assert {:error, %Error{process: "broken", field: "command"}} = Stack.load(path)
     assert Stack.snapshot() == %{path: nil, processes: []}
     refute File.exists?(pid_path)
   end
@@ -134,7 +134,7 @@ defmodule Pretzel.StackTest do
         %{name: "broken"}
       ])
 
-    assert {:error, %Error{process: "broken", field: :command}} = Stack.load(invalid_path)
+    assert {:error, %Error{process: "broken", field: "command"}} = Stack.load(invalid_path)
     assert Stack.snapshot() == current_snapshot
     assert Stack.logs(process_name, 10) == ["current log"]
   end
@@ -1156,9 +1156,115 @@ defmodule Pretzel.StackTest do
   end
 
   defp write_config(tmp_dir, processes) do
-    path = Path.join(tmp_dir, "pretzel.exs")
-    File.write!(path, inspect(%{processes: processes}, pretty: true, limit: :infinity))
+    path = Path.join(tmp_dir, "pretzel.toml")
+
+    ready_names =
+      processes
+      |> Enum.flat_map(&Map.get(&1, :depends_on, []))
+      |> MapSet.new()
+
+    contents =
+      "version = 1\n\n" <>
+        Enum.map_join(processes, "\n", &encode_process(&1, ready_names))
+
+    File.write!(path, contents)
     path
+  end
+
+  defp encode_process(process, ready_names) do
+    health_check = Map.get(process, :health_check)
+
+    fields =
+      [
+        "[[processes]]",
+        toml_assignment(process, :name, &toml_string/1),
+        toml_assignment(process, :command, &toml_string/1),
+        toml_assignment(process, :args, &toml_array/1),
+        toml_assignment(process, :cwd, &toml_string/1),
+        toml_assignment(process, :env, &toml_inline_table/1),
+        toml_assignment(process, :depends_on, &toml_array/1)
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    ready =
+      if MapSet.member?(ready_names, Map.get(process, :name)) and is_map(health_check) do
+        command_probe("processes.ready", health_check, true)
+      end
+
+    health =
+      if is_map(health_check) do
+        command_probe("processes.health", health_check, false)
+      end
+
+    [Enum.join(fields, "\n"), ready, health]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join("\n\n")
+    |> Kernel.<>("\n")
+  end
+
+  defp command_probe(prefix, health_check, readiness?) do
+    command = Map.fetch!(health_check, :command)
+    args = Map.get(health_check, :args, [])
+    interval_ms = Map.get(health_check, :interval_ms, 1_000)
+    timeout_ms = Map.get(health_check, :timeout_ms, 1_000)
+
+    if readiness? do
+      """
+      [#{prefix}]
+
+      [[#{prefix}.checks]]
+      type = "command"
+      command = #{toml_string(command)}
+      args = #{toml_array(args)}
+      interval = "#{interval_ms}ms"
+      attempt_timeout = "#{timeout_ms}ms"
+      """
+      |> String.trim()
+    else
+      """
+      [#{prefix}]
+      type = "command"
+      command = #{toml_string(command)}
+      args = #{toml_array(args)}
+      interval = "#{interval_ms}ms"
+      attempt_timeout = "#{timeout_ms}ms"
+      """
+      |> String.trim()
+    end
+  end
+
+  defp toml_assignment(map, key, encoder) do
+    case Map.fetch(map, key) do
+      {:ok, value} -> "#{key} = #{encoder.(value)}"
+      :error -> nil
+    end
+  end
+
+  defp toml_array(values) do
+    "[" <> Enum.map_join(values, ", ", &toml_string/1) <> "]"
+  end
+
+  defp toml_inline_table(values) do
+    entries =
+      values
+      |> Enum.sort_by(fn {key, _value} -> key end)
+      |> Enum.map_join(", ", fn {key, value} ->
+        "#{toml_string(key)} = #{toml_string(value)}"
+      end)
+
+    "{#{entries}}"
+  end
+
+  defp toml_string(value) do
+    escaped =
+      value
+      |> String.replace("\\", "\\\\")
+      |> String.replace("\"", "\\\"")
+      |> String.replace("\n", "\\n")
+      |> String.replace("\r", "\\r")
+      |> String.replace("\t", "\\t")
+
+    "\"#{escaped}\""
   end
 
   defp process_summary(name) do

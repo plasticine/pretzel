@@ -2,7 +2,7 @@ defmodule Pretzel.Stack do
   @moduledoc """
   Owns the loaded stack and the runtime state of its managed processes.
 
-  Callers load one trusted config path, request lifecycle changes, and poll bounded
+  Callers load one TOML config path, request lifecycle changes, and poll bounded
   summaries. Subprocess supervisors and MuonTrap remain implementation details.
   """
 
@@ -96,7 +96,7 @@ defmodule Pretzel.Stack do
   end
 
   @doc """
-  Validates a trusted config path and installs it as the current stack.
+  Validates a TOML config path and installs it as the current stack.
 
   Validation finishes before the coordinator can start any subprocess. Loading a
   new valid config first stops the previously loaded stack.
@@ -845,7 +845,7 @@ defmodule Pretzel.Stack do
        path: "",
        process: nil,
        field: nil,
-       correction: "Load a valid trusted config path before starting processes."
+       correction: "Load a valid TOML config path before starting processes."
      }}
   end
 
