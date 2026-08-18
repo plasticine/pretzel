@@ -6,14 +6,21 @@ defmodule Pretzel.Logs do
   ingestor supervisor. Start an ingestor for each process run, then call
   `admit/4` from that run's output callback. The call sanitizes and bounds the
   line in the per-run ingestor and returns only after SQLite commits it.
+
+  Reads go through a separate connection. `newest_window/2`, `window_after/3`,
+  `window_before/3`, and `query/1` return bounded pages whose positions are opaque
+  `Pretzel.Logs.Cursor` tokens.
   """
 
   alias Pretzel.Error
+  alias Pretzel.Logs.Cursor
   alias Pretzel.Logs.Ingestor
+  alias Pretzel.Logs.Reader
   alias Pretzel.Logs.Writer
 
   @registry Pretzel.Logs.Registry
   @ingestor_supervisor Pretzel.Logs.IngestorSupervisor
+  @reader Pretzel.Logs.Reader
 
   @doc """
   Starts the sole ingestor for a process run.
@@ -22,6 +29,9 @@ defmodule Pretzel.Logs do
   the same attempt, and a run ID is normalized so `1` and `"1"` name one run.
   Test and embedded callers can override `:registry`, `:supervisor`, and
   `:writer`; runtime callers use the supervised defaults.
+
+  Pass the process's configured `:format` to parse structured records during
+  admission. It defaults to `:text`, which stores no structured fields.
 
   Returns `{:error, :max_children}` once the runtime holds the maximum number of
   concurrent ingestors, and an actionable error while the ingestion domain is
@@ -83,6 +93,47 @@ defmodule Pretzel.Logs do
       {:ok, ingestor} -> terminate_ingestor(supervisor, ingestor)
       _other -> :ok
     end
+  end
+
+  @doc """
+  Returns the newest bounded window of durable records for one process.
+  """
+  @spec newest_window(String.t(), keyword()) ::
+          {:ok, Reader.Window.t()} | {:error, Error.t()}
+  def newest_window(process_name, opts \\ []) when is_binary(process_name) do
+    {reader, opts} = Keyword.pop(opts, :reader, @reader)
+    Reader.newest(reader, process_name, opts)
+  end
+
+  @doc """
+  Returns the window of durable records immediately after an opaque cursor.
+  """
+  @spec window_after(String.t(), Cursor.t(), keyword()) ::
+          {:ok, Reader.Window.t()} | {:error, Error.t()}
+  def window_after(process_name, cursor, opts \\ []) when is_binary(process_name) do
+    {reader, opts} = Keyword.pop(opts, :reader, @reader)
+    Reader.after_cursor(reader, process_name, cursor, opts)
+  end
+
+  @doc """
+  Returns the window of durable records immediately before an opaque cursor.
+  """
+  @spec window_before(String.t(), Cursor.t(), keyword()) ::
+          {:ok, Reader.Window.t()} | {:error, Error.t()}
+  def window_before(process_name, cursor, opts \\ []) when is_binary(process_name) do
+    {reader, opts} = Keyword.pop(opts, :reader, @reader)
+    Reader.before_cursor(reader, process_name, cursor, opts)
+  end
+
+  @doc """
+  Returns one bounded page for a general durable log query.
+
+  See `Pretzel.Logs.Reader.query/2` for the supported filters.
+  """
+  @spec query(keyword()) :: {:ok, Reader.Window.t()} | {:error, Error.t()}
+  def query(opts \\ []) do
+    {reader, opts} = Keyword.pop(opts, :reader, @reader)
+    Reader.query(reader, opts)
   end
 
   # `Registry.lookup/2` raises once the registry's tables are gone, so a

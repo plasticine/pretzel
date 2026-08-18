@@ -4,14 +4,15 @@ defmodule Pretzel.Logs.Supervisor do
 
   Every instance owns a `Pretzel.Logs.Ingestion` domain holding a unique-key
   ingestor registry and dynamic supervisor. A configured instance also runs
-  migrations, hands the configured connection to one writer, and rebuilds that
-  writer after a child failure. The root application starts the infrastructure
-  without a database before later runtime wiring installs the configured log
-  subtree.
+  migrations, hands the configured write connection to one writer, and starts one
+  reader that opens its own read-only connection. The root application starts the
+  infrastructure without a database before later runtime wiring installs the
+  configured log subtree.
 
-  The strategy is `:one_for_one` so the two children fail independently: a
-  writer crash leaves live ingestors registered and admitting into the restarted
-  writer, and an ingestion rebuild leaves the writer's batch untouched.
+  The strategy is `:one_for_one` so the children fail independently: a writer
+  crash leaves live ingestors registered and admitting into the restarted writer,
+  a reader crash leaves admission untouched, and an ingestion rebuild leaves the
+  writer's batch alone.
   """
 
   use Supervisor
@@ -19,6 +20,7 @@ defmodule Pretzel.Logs.Supervisor do
   alias Pretzel.Error
   alias Pretzel.Logs.Ingestion
   alias Pretzel.Logs.Migrations
+  alias Pretzel.Logs.Reader
   alias Pretzel.Logs.Writer
 
   @registry Pretzel.Logs.Registry
@@ -57,10 +59,14 @@ defmodule Pretzel.Logs.Supervisor do
     case Migrations.initialize(database) do
       {:ok, connection} ->
         writer_name = Keyword.get(opts, :writer_name, Writer)
+        reader_name = Keyword.get(opts, :reader_name, Reader)
 
         children =
           infrastructure ++
-            [{Writer, database: database, connection: connection, name: writer_name}]
+            [
+              {Writer, database: database, connection: connection, name: writer_name},
+              {Reader, database: database, name: reader_name}
+            ]
 
         Supervisor.init(children, strategy: :one_for_one)
 

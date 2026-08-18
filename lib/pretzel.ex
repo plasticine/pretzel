@@ -8,11 +8,18 @@ defmodule Pretzel do
   """
 
   alias Pretzel.Error
+  alias Pretzel.Logs
+  alias Pretzel.Logs.Cursor
+  alias Pretzel.Logs.Reader
   alias Pretzel.Stack
 
   @type process_state :: Stack.process_state()
   @type process_summary :: Stack.process_summary()
   @type snapshot :: Stack.snapshot()
+
+  @type log_cursor :: Cursor.t()
+  @type log_entry :: Reader.Entry.t()
+  @type log_window :: Reader.Window.t()
 
   @doc """
   Loads and validates one Pretzel TOML configuration file.
@@ -34,6 +41,37 @@ defmodule Pretzel do
   """
   @spec logs(String.t(), non_neg_integer()) :: [String.t()]
   defdelegate logs(name, limit), to: Stack
+
+  @doc """
+  Returns the newest bounded window of durable log records for one process.
+
+  Cursors in the returned window are opaque. Pass them back to `log_window_after/3`
+  and `log_window_before/3` unchanged.
+  """
+  @spec log_window(String.t(), keyword()) :: {:ok, log_window()} | {:error, Error.t()}
+  defdelegate log_window(name, opts \\ []), to: Logs, as: :newest_window
+
+  @doc """
+  Returns the durable log window immediately after an opaque cursor.
+  """
+  @spec log_window_after(String.t(), log_cursor(), keyword()) ::
+          {:ok, log_window()} | {:error, Error.t()}
+  defdelegate log_window_after(name, cursor, opts \\ []), to: Logs, as: :window_after
+
+  @doc """
+  Returns the durable log window immediately before an opaque cursor.
+  """
+  @spec log_window_before(String.t(), log_cursor(), keyword()) ::
+          {:ok, log_window()} | {:error, Error.t()}
+  defdelegate log_window_before(name, cursor, opts \\ []), to: Logs, as: :window_before
+
+  @doc """
+  Returns one bounded page for a general durable log query.
+
+  See `Pretzel.Logs.Reader.query/2` for the supported filters.
+  """
+  @spec log_query(keyword()) :: {:ok, log_window()} | {:error, Error.t()}
+  defdelegate log_query(opts \\ []), to: Logs, as: :query
 
   @doc """
   Starts a process after marking its dependency closure as desired.

@@ -96,6 +96,40 @@ defmodule Pretzel.Logs.Migrations do
     end
   end
 
+  @doc """
+  Opens a configured read-only connection for an already initialized database.
+
+  The log subsystem keeps the reader's connection separate from the writer's. The
+  read-only mode makes that separation structural rather than conventional: this
+  handle cannot write, so a query can never take a write lock or begin a
+  transaction the writer is waiting for.
+
+  Fails when the database is absent or its migration history is not the ordered
+  prefix this release expects, so a reader never serves rows from a schema it does
+  not understand.
+  """
+  @spec open_reader(String.t()) :: {:ok, connection()} | {:error, Error.t()}
+  def open_reader(database) when is_binary(database) do
+    case Sqlite3.open(database, mode: :readonly) do
+      {:ok, connection} ->
+        configure_reader(connection, database)
+
+      {:error, reason} ->
+        initialization_error(database, "could not open for reading: #{inspect(reason)}")
+    end
+  end
+
+  defp configure_reader(connection, database) do
+    with :ok <- set_busy_timeout(connection),
+         {:ok, _applied} <- applied_versions(connection) do
+      {:ok, connection}
+    else
+      {:error, detail} ->
+        Sqlite3.close(connection)
+        initialization_error(database, detail)
+    end
+  end
+
   defp configure(connection) do
     with :ok <- set_busy_timeout(connection),
          :ok <- set_journal_mode(connection),
