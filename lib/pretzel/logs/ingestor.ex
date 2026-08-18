@@ -4,6 +4,7 @@ defmodule Pretzel.Logs.Ingestor do
   use GenServer
 
   alias Pretzel.Error
+  alias Pretzel.Logs.Parser
   alias Pretzel.Logs.Sanitizer
   alias Pretzel.Logs.Sanitizer.Result
   alias Pretzel.Logs.Writer
@@ -46,6 +47,7 @@ defmodule Pretzel.Logs.Ingestor do
        process_name: Keyword.fetch!(opts, :process_name),
        run_id: to_string(Keyword.fetch!(opts, :run_id)),
        source: Keyword.get(opts, :source, :managed_output),
+       format: Keyword.get(opts, :format, :text),
        max_line_bytes: Keyword.fetch!(opts, :max_line_bytes),
        writer: Keyword.fetch!(opts, :writer),
        sanitizer: Keyword.get(opts, :sanitizer, &Sanitizer.sanitize/2),
@@ -58,14 +60,23 @@ defmodule Pretzel.Logs.Ingestor do
     arrival_at_utc_us = state.clock.()
     %Result{} = sanitized = state.sanitizer.(line, state.max_line_bytes)
 
+    # Parse once, here. The record carries every structured field the reader
+    # needs, so no query consumer decodes the stored line again.
+    parsed = Parser.parse(sanitized.message, state.format)
+
     record = %Record{
       process_name: state.process_name,
       run_id: state.run_id,
       arrival_at_utc_us: arrival_at_utc_us,
       message: sanitized.message,
       source: state.source,
+      level: parsed.level,
+      parsed_message: parsed.parsed_message,
+      logger: parsed.logger,
+      structured_fields_json: parsed.structured_fields_json,
       truncated: sanitized.truncated,
-      invalid_utf8: sanitized.invalid_utf8
+      invalid_utf8: sanitized.invalid_utf8,
+      parser_failure: parsed.parser_failure
     }
 
     {:reply, Writer.admit(state.writer, record), state}

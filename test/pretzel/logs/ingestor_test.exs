@@ -313,6 +313,121 @@ defmodule Pretzel.Logs.IngestorTest do
     assert error.message =~ "unavailable"
   end
 
+  @tag :structured
+  test "stores the fields parsed during admission", %{database: database} do
+    %{writer: writer} = start_configured_logs(database)
+
+    assert {:ok, _ingestor} =
+             Logs.start_ingestor("web", "run-1", ingestor_opts(writer, format: :json))
+
+    assert {:ok, 1} =
+             Logs.admit(
+               "web",
+               "run-1",
+               ~s({"level":"warn","msg":"slow query","logger":"repo","ms":42}),
+               registry: @registry
+             )
+
+    assert structured_row(database) == [
+             ~s({"level":"warn","msg":"slow query","logger":"repo","ms":42}),
+             "warn",
+             "slow query",
+             "repo",
+             ~s({"ms":42}),
+             0
+           ]
+  end
+
+  @tag :structured
+  test "parses the sanitized line, so control data cannot break a record", %{database: database} do
+    %{writer: writer} = start_configured_logs(database)
+
+    assert {:ok, _ingestor} =
+             Logs.start_ingestor("web", "run-1", ingestor_opts(writer, format: :json))
+
+    wrapped = <<0x1B, "[32m", ~s({"level":"info","msg":"green"}), 0x1B, "[0m">>
+    assert {:ok, 1} = Logs.admit("web", "run-1", wrapped, registry: @registry)
+
+    assert [_message, "info", "green", nil, nil, 0] = structured_row(database)
+  end
+
+  @tag :structured
+  test "keeps the normalized text and flags a parse failure", %{database: database} do
+    %{writer: writer} = start_configured_logs(database)
+
+    assert {:ok, _ingestor} =
+             Logs.start_ingestor("web", "run-1", ingestor_opts(writer, format: :json))
+
+    assert {:ok, 1} = Logs.admit("web", "run-1", "not json at all", registry: @registry)
+
+    assert structured_row(database) == ["not json at all", nil, nil, nil, nil, 1]
+  end
+
+  @tag :structured
+  test "a truncated structured line fails to parse", %{database: database} do
+    %{writer: writer} = start_configured_logs(database)
+
+    assert {:ok, _ingestor} =
+             Logs.start_ingestor(
+               "web",
+               "run-1",
+               ingestor_opts(writer, format: :json, max_line_bytes: 16)
+             )
+
+    assert {:ok, 1} =
+             Logs.admit("web", "run-1", ~s({"level":"info","msg":"gone"}), registry: @registry)
+
+    assert [message, nil, nil, nil, nil, 1] = structured_row(database)
+    assert message == ~s({"level":"info",)
+  end
+
+  @tag :structured
+  test "logfmt mode stores structured fields", %{database: database} do
+    %{writer: writer} = start_configured_logs(database)
+
+    assert {:ok, _ingestor} =
+             Logs.start_ingestor("web", "run-1", ingestor_opts(writer, format: :logfmt))
+
+    assert {:ok, 1} =
+             Logs.admit("web", "run-1", ~s(level=error msg="disk full" code=28),
+               registry: @registry
+             )
+
+    assert [_message, "error", "disk full", nil, ~s({"code":"28"}), 0] = structured_row(database)
+  end
+
+  @tag :structured
+  test "text mode is the default and stores no structured fields", %{database: database} do
+    %{writer: writer} = start_configured_logs(database)
+
+    assert {:ok, _ingestor} = Logs.start_ingestor("web", "run-1", ingestor_opts(writer))
+
+    assert {:ok, 1} =
+             Logs.admit("web", "run-1", ~s({"level":"info","msg":"ignored"}), registry: @registry)
+
+    assert structured_row(database) == [
+             ~s({"level":"info","msg":"ignored"}),
+             nil,
+             nil,
+             nil,
+             nil,
+             0
+           ]
+  end
+
+  defp structured_row(database) do
+    reader = open_database!(database)
+    on_exit(fn -> close_database(reader) end)
+
+    [row] =
+      query!(reader, """
+      SELECT message, level, parsed_message, logger, structured_fields_json, parser_failure
+      FROM log_records
+      """)
+
+    row
+  end
+
   defp start_log_infrastructure do
     start_supervised!(
       {LogsSupervisor,

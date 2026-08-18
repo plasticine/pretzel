@@ -1,0 +1,39 @@
+# name|format|input|level|parsed_message|logger|fields_json|parser_failure
+#
+# `-` means the column is empty. No field may contain `|`. Cases needing
+# backslashes, quotes, or control characters live in parser_test.exs, where a
+# string literal states them without a second escaping layer.
+
+text_plain|text|hello world|-|-|-|-|false
+text_ignores_json|text|{"level":"info","msg":"x"}|-|-|-|-|false
+text_ignores_logfmt|text|level=info msg=x|-|-|-|-|false
+
+json_full|json|{"level":"info","message":"started","logger":"app","port":4000}|info|started|app|{"port":4000}|false
+json_message_alias|json|{"msg":"short","level":"WARN"}|warn|short|-|-|false
+json_severity_alias|json|{"severity":"error","message":"boom"}|error|boom|-|-|false
+json_logger_alias|json|{"logger_name":"repo","msg":"query"}|-|query|repo|-|false
+json_level_is_case_insensitive|json|{"level":"Critical","msg":"down"}|fatal|down|-|-|false
+json_level_alias_warning|json|{"level":"warning","msg":"slow"}|warn|slow|-|-|false
+json_unknown_level_is_kept|json|{"level":"verbose","message":"hi"}|-|hi|-|{"level":"verbose"}|false
+json_numeric_message_is_kept|json|{"message":42,"level":"info"}|info|-|-|{"message":42}|false
+json_first_present_key_wins|json|{"message":null,"msg":"fallback"}|-|-|-|{"message":null,"msg":"fallback"}|false
+json_sorts_remaining_keys|json|{"z":1,"a":2}|-|-|-|{"a":2,"z":1}|false
+json_sorts_nested_keys|json|{"message":"m","ctx":{"b":2,"a":1}}|-|m|-|{"ctx":{"a":1,"b":2}}|false
+json_keeps_arrays|json|{"msg":"m","tags":["b","a"]}|-|m|-|{"tags":["b","a"]}|false
+json_array_is_not_a_record|json|[1,2]|-|-|-|-|true
+json_scalar_is_not_a_record|json|"just a string"|-|-|-|-|true
+json_truncated_object|json|{"a":|-|-|-|-|true
+json_plain_text|json|plain text line|-|-|-|-|true
+
+logfmt_basic|logfmt|level=info msg=started port=4000|info|started|-|{"port":"4000"}|false
+logfmt_quoted_value|logfmt|msg="hello world" level=warn|warn|hello world|-|-|false
+logfmt_logger|logfmt|logger=repo msg=query level=debug|debug|query|repo|-|false
+logfmt_extra_fields|logfmt|level=error msg=fail code=500 retry=true|error|fail|-|{"code":"500","retry":"true"}|false
+logfmt_duplicate_key_keeps_last|logfmt|a=1 a=2|-|-|-|{"a":"2"}|false
+logfmt_unknown_level_is_kept|logfmt|level=verbose msg=hi|-|hi|-|{"level":"verbose"}|false
+logfmt_value_may_contain_equals|logfmt|url=http://a?b=c msg=ok|-|ok|-|{"url":"http://a?b=c"}|false
+logfmt_tab_separated|logfmt|level=info	msg=tabbed|info|tabbed|-|-|false
+logfmt_bare_token_is_malformed|logfmt|hello world|-|-|-|-|true
+logfmt_trailing_token_is_malformed|logfmt|level=info oops|-|-|-|-|true
+logfmt_empty_key_is_malformed|logfmt|=value|-|-|-|-|true
+logfmt_json_line_is_malformed|logfmt|{"level":"info"}|-|-|-|-|true
