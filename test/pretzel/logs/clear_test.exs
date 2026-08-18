@@ -161,6 +161,7 @@ defmodule Pretzel.Logs.ClearTest do
         writer: @writer,
         registry: @registry,
         supervisor: @ingestor_supervisor,
+        tail: __MODULE__.Tail,
         max_line_bytes: 16_384
       )
 

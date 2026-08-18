@@ -142,6 +142,7 @@ defmodule Pretzel.StackTest do
   end
 
   @tag :single_process
+  @tag :single_process
   test "starts a real daemon, captures merged stdout and stderr, and stops it intentionally", %{
     tmp_dir: tmp_dir,
     process_name: process_name
@@ -174,6 +175,7 @@ defmodule Pretzel.StackTest do
     assert File.read!(pid_path) == Integer.to_string(os_pid)
   end
 
+  @tag :single_process
   @tag :single_process
   test "stop waits for MuonTrap native cleanup before reporting stopped", %{
     tmp_dir: tmp_dir,
@@ -913,7 +915,10 @@ defmodule Pretzel.StackTest do
       1_000
     )
 
-    refute os_process_alive?(os_pid)
+    # The runtime domain now tears the daemon down as part of its own shutdown
+    # rather than through a synchronous wait in the coordinator, so the native
+    # reap completes shortly after the supervisor is gone rather than before it.
+    assert_eventually(fn -> not os_process_alive?(os_pid) end)
     assert_eventually(fn -> not os_process_alive?(health_pid) end)
     assert Stack.snapshot() == %{path: nil, processes: []}
     assert Stack.logs(process_name, 20) == []

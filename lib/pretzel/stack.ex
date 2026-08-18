@@ -14,6 +14,8 @@ defmodule Pretzel.Stack do
   alias Pretzel.DependencyGraph
   alias Pretzel.Error
   alias Pretzel.LogStore
+  alias Pretzel.Logs
+  alias Pretzel.Runtime.Daemon
   alias Pretzel.Stack.Reconciler
   alias Pretzel.Stack.Runtime
   alias Pretzel.Stack.State
@@ -354,11 +356,15 @@ defmodule Pretzel.Stack do
     end)
   end
 
+  # Each start attempt is a new run. The run ID names the ingestor that owns this
+  # attempt's output, so a restart never appends to the previous run's history and
+  # a late line from a dead daemon cannot be mistaken for a live one.
   defp start_runtime(state, name, runtime) do
     runtime = cancel_health(runtime)
-    child_spec = daemon_child_spec(runtime.spec)
+    run_id = next_run_id(name)
+    open_ingestor(runtime.spec, run_id)
 
-    case start_daemon(child_spec) do
+    case Daemon.start(runtime.spec, run_id) do
       {:ok, pid} ->
         monitor_ref = Process.monitor(pid)
         process_state = Runtime.started_state(runtime.spec.health_check != nil)
@@ -368,7 +374,8 @@ defmodule Pretzel.Stack do
             runtime
             | state: process_state,
               daemon_pid: pid,
-              monitor_ref: monitor_ref
+              monitor_ref: monitor_ref,
+              run_id: run_id
           })
 
         if runtime.spec.health_check do
@@ -379,36 +386,34 @@ defmodule Pretzel.Stack do
 
       {:error, reason} ->
         append_launch_diagnostic(runtime.spec, reason)
+        close_ingestor(name, run_id)
 
         put_runtime(state, name, %{
           runtime
           | state: :failed,
             daemon_pid: nil,
-            monitor_ref: nil
+            monitor_ref: nil,
+            run_id: nil
         })
     end
   end
 
-  defp start_daemon(child_spec) do
-    DynamicSupervisor.start_child(Pretzel.ProcessSupervisor, child_spec)
-  catch
-    kind, reason -> {:error, {kind, reason}}
+  defp next_run_id(name) do
+    "#{name}-#{System.unique_integer([:positive, :monotonic])}"
   end
 
-  defp daemon_child_spec(%ProcessConfig{} = spec) do
-    options = [
-      cd: spec.cwd,
-      env: spec.env,
-      stderr_to_stdout: true,
-      logger_fun: fn line -> LogStore.append(spec.name, line) end,
-      exit_status_to_reason: fn status -> {:shutdown, {:exit_status, status}} end
-    ]
+  defp open_ingestor(spec, run_id) do
+    Logs.start_ingestor(spec.name, run_id, ingestor_opts(spec))
+    :ok
+  end
 
-    Supervisor.child_spec(
-      {MuonTrap.Daemon, [spec.command, spec.args, options]},
-      id: {:pretzel_process, spec.name},
-      restart: :temporary
-    )
+  defp close_ingestor(_name, nil), do: :ok
+  defp close_ingestor(name, run_id), do: Logs.stop_ingestor(name, run_id)
+
+  defp ingestor_opts(%ProcessConfig{logs: nil}), do: []
+
+  defp ingestor_opts(%ProcessConfig{logs: logs}) do
+    [format: logs.format, max_line_bytes: logs.max_line_bytes]
   end
 
   defp start_health_check(state, name) do
@@ -648,15 +653,10 @@ defmodule Pretzel.Stack do
         state = put_runtime(state, name, runtime)
         wrapper_pid = daemon_wrapper_pid(pid)
 
-        case DynamicSupervisor.terminate_child(Pretzel.ProcessSupervisor, pid) do
-          :ok ->
-            wait_for_native_cleanup(wrapper_pid)
-            finish_stop(state, name)
-
-          {:error, :not_found} ->
-            wait_for_native_cleanup(wrapper_pid)
-            finish_stop(state, name)
-        end
+        :ok = Daemon.stop(pid)
+        wait_for_native_cleanup(wrapper_pid)
+        close_ingestor(name, runtime.run_id)
+        finish_stop(state, name)
     end
   end
 

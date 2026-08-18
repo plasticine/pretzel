@@ -265,6 +265,7 @@ defmodule Pretzel.Logs.RetentionTest do
         writer: @writer,
         registry: @registry,
         supervisor: @ingestor_supervisor,
+        tail: @tail,
         max_line_bytes: 16_384
       )
 

@@ -114,6 +114,7 @@ defmodule PretzelTest do
       writer: __MODULE__.Writer,
       registry: __MODULE__.Registry,
       supervisor: __MODULE__.IngestorSupervisor,
+      tail: __MODULE__.Tail,
       max_line_bytes: 16_384
     ]
   end

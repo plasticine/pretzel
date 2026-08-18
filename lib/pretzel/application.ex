@@ -7,12 +7,13 @@ defmodule Pretzel.Application do
 
   @impl true
   def start(_type, _args) do
+    # Logging sits outside the runtime domain on purpose: a managed process must
+    # keep running when logging fails, and logging must be able to rebuild without
+    # touching a managed process.
     children = [
-      {DynamicSupervisor, strategy: :one_for_one, name: Pretzel.ProcessSupervisor},
-      {Task.Supervisor, name: Pretzel.HealthSupervisor},
       Pretzel.Logs.Supervisor,
       Pretzel.LogStore,
-      Pretzel.Stack
+      Pretzel.Runtime.Supervisor
     ]
 
     opts = [strategy: :one_for_one, name: Pretzel.Supervisor]
