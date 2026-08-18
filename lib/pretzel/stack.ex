@@ -14,6 +14,10 @@ defmodule Pretzel.Stack do
   alias Pretzel.DependencyGraph
   alias Pretzel.Error
   alias Pretzel.LogStore
+  alias Pretzel.Stack.Reconciler
+  alias Pretzel.Stack.Runtime
+  alias Pretzel.Stack.State
+  alias Pretzel.Stack.State.Process, as: RuntimeProcess
 
   @health_output_limit 2_048
   @health_cleanup_allowance_ms 1_000
@@ -44,20 +48,6 @@ defmodule Pretzel.Stack do
           processes: [process_summary()]
         }
 
-  defmodule Runtime do
-    @moduledoc false
-
-    @enforce_keys [:spec]
-    defstruct spec: nil,
-              state: :stopped,
-              desired: false,
-              daemon_pid: nil,
-              monitor_ref: nil,
-              health_task: nil,
-              health_timer: nil,
-              health_started_at: nil
-  end
-
   defmodule HealthOutput do
     @moduledoc false
 
@@ -80,12 +70,6 @@ defmodule Pretzel.Stack do
       bytes = min(byte_size(chunk), remaining)
       %{output | data: data <> binary_part(chunk, 0, bytes)}
     end
-  end
-
-  defmodule State do
-    @moduledoc false
-
-    defstruct definition: nil, order: [], processes: %{}
   end
 
   @doc """
@@ -195,7 +179,7 @@ defmodule Pretzel.Stack do
 
     processes =
       Map.new(definition.process_by_name, fn {name, spec} ->
-        {name, %Runtime{spec: spec}}
+        {name, %RuntimeProcess{spec: spec}}
       end)
 
     state = %State{
@@ -308,7 +292,7 @@ defmodule Pretzel.Stack do
 
   def handle_info({:run_health_check, name, token}, state) do
     case Map.fetch(state.processes, name) do
-      {:ok, %Runtime{health_timer: {_timer_ref, ^token}} = runtime} ->
+      {:ok, %RuntimeProcess{health_timer: {_timer_ref, ^token}} = runtime} ->
         state = put_runtime(state, name, %{runtime | health_timer: nil})
         {:noreply, start_health_check(state, name)}
 
@@ -347,36 +331,26 @@ defmodule Pretzel.Stack do
     end
   end
 
+  # Reconciling is decide-then-act. `Reconciler.plan/2` is pure and answers what
+  # should happen; everything below this line performs it. A start can make a
+  # dependant eligible, so the plan is recomputed against the state each start
+  # produced rather than against the snapshot it began with.
   defp reconcile(state, retry_failed \\ MapSet.new()) do
-    Enum.reduce(state.order, state, fn name, current_state ->
-      reconcile_runtime(current_state, name, retry_failed)
-    end)
-  end
+    plan = Reconciler.plan(state, retry_failed)
 
-  defp reconcile_runtime(state, name, retry_failed) do
-    runtime = Map.fetch!(state.processes, name)
+    state =
+      Enum.reduce(plan.blocks, state, fn name, current ->
+        State.update!(current, name, &%{&1 | state: :blocked})
+      end)
 
-    cond do
-      not runtime.desired ->
-        state
+    Enum.reduce(plan.starts, state, fn name, current ->
+      case State.fetch!(current, name) do
+        %RuntimeProcess{desired: true, daemon_pid: nil} = runtime ->
+          start_runtime(current, name, runtime)
 
-      runtime.daemon_pid != nil or runtime.state == :stopping ->
-        state
-
-      runtime.state == :failed and not MapSet.member?(retry_failed, name) ->
-        state
-
-      dependencies_healthy?(state, runtime.spec) ->
-        start_runtime(state, name, runtime)
-
-      true ->
-        put_runtime(state, name, %{runtime | state: :blocked})
-    end
-  end
-
-  defp dependencies_healthy?(state, spec) do
-    Enum.all?(spec.depends_on, fn dependency ->
-      Map.fetch!(state.processes, dependency).state == :healthy
+        _already_handled ->
+          current
+      end
     end)
   end
 
@@ -387,7 +361,7 @@ defmodule Pretzel.Stack do
     case start_daemon(child_spec) do
       {:ok, pid} ->
         monitor_ref = Process.monitor(pid)
-        process_state = if runtime.spec.health_check, do: :starting, else: :running
+        process_state = Runtime.started_state(runtime.spec.health_check != nil)
 
         state =
           put_runtime(state, name, %{
@@ -588,9 +562,9 @@ defmodule Pretzel.Stack do
     }
   end
 
-  defp cancel_health_timer(%Runtime{health_timer: nil}), do: :ok
+  defp cancel_health_timer(%RuntimeProcess{health_timer: nil}), do: :ok
 
-  defp cancel_health_timer(%Runtime{
+  defp cancel_health_timer(%RuntimeProcess{
          spec: spec,
          health_timer: {timer_ref, token}
        }) do
@@ -632,7 +606,7 @@ defmodule Pretzel.Stack do
   defp stop_all_processes(%State{definition: nil} = state), do: state
 
   defp stop_all_processes(state) do
-    stop_processes(state, DependencyGraph.shutdown_order(state.definition.graph))
+    stop_processes(state, Reconciler.stop_plan(state))
   end
 
   defp stop_processes(state, names) do
@@ -705,16 +679,9 @@ defmodule Pretzel.Stack do
     })
   end
 
-  defp set_desired(state, names, desired) do
-    Enum.reduce(names, state, fn name, current_state ->
-      runtime = Map.fetch!(current_state.processes, name)
-      put_runtime(current_state, name, %{runtime | desired: desired})
-    end)
-  end
+  defp set_desired(state, names, desired), do: State.set_desired(state, names, desired)
 
-  defp put_runtime(state, name, runtime) do
-    %{state | processes: Map.put(state.processes, name, runtime)}
-  end
+  defp put_runtime(state, name, runtime), do: State.put(state, name, runtime)
 
   defp runtime_by_health_ref(state, ref) do
     Enum.find_value(state.processes, fn {name, runtime} ->
