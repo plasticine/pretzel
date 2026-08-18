@@ -197,6 +197,21 @@ defmodule Pretzel.Logs.Writer do
     :exit, _reason -> {:error, unavailable_error()}
   end
 
+  @doc """
+  Commits retained emergency records in their original sequence.
+
+  Runs before the writer accepts anything new, so recovery restores the order the
+  records arrived in rather than interleaving them with live output. A record
+  already carrying `preceding_gap` keeps it, which is how declared loss survives
+  into durable history.
+  """
+  @spec replay(GenServer.server(), [Record.t()]) :: :ok | {:error, Error.t()}
+  def replay(writer, records) when is_list(records) do
+    GenServer.call(writer, {:replay, records}, :infinity)
+  catch
+    :exit, _reason -> {:error, unavailable_error()}
+  end
+
   @impl true
   def handle_call({:admit, record}, from, state) do
     state = enqueue(state, record, from)
@@ -212,6 +227,25 @@ defmodule Pretzel.Logs.Writer do
     case drain(state) do
       {:ok, drained} ->
         reply_clear(drained, process_name)
+
+      {:error, error, drained} ->
+        {:stop, {:batch_failed, error.message}, {:error, error}, drained}
+    end
+  end
+
+  def handle_call({:replay, []}, _from, state), do: {:reply, :ok, state}
+
+  def handle_call({:replay, records}, _from, state) do
+    case drain(state) do
+      {:ok, drained} ->
+        case commit_batch(drained, Enum.map(records, &{&1, nil})) do
+          {:ok, _cursors} ->
+            {:reply, :ok, drained}
+
+          {:error, reason} ->
+            error = writer_error(drained.database, "replay failed: #{reason}")
+            {:stop, {:replay_failed, error.message}, {:error, error}, drained}
+        end
 
       {:error, error, drained} ->
         {:stop, {:batch_failed, error.message}, {:error, error}, drained}

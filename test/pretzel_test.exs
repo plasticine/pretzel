@@ -105,6 +105,7 @@ defmodule PretzelTest do
        database: database,
        writer_name: __MODULE__.Writer,
        reader_name: __MODULE__.Reader,
+       tail_name: __MODULE__.Tail,
        registry_name: __MODULE__.Registry,
        ingestor_supervisor_name: __MODULE__.IngestorSupervisor}
     )

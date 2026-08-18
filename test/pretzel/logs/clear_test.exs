@@ -16,6 +16,7 @@ defmodule Pretzel.Logs.ClearTest do
        database: database,
        writer_name: @writer,
        reader_name: @reader,
+       tail_name: __MODULE__.Tail,
        registry_name: @registry,
        ingestor_supervisor_name: @ingestor_supervisor}
     )

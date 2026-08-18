@@ -249,6 +249,7 @@ defmodule Pretzel.Logs.RetentionTest do
            writer_name: @writer,
            reader_name: @reader,
            retention_name: @retention,
+           tail_name: __MODULE__.Tail,
            registry_name: @registry,
            ingestor_supervisor_name: @ingestor_supervisor,
            interval_ms: 60_000

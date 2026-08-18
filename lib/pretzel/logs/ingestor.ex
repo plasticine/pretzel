@@ -4,6 +4,7 @@ defmodule Pretzel.Logs.Ingestor do
   use GenServer
 
   alias Pretzel.Error
+  alias Pretzel.Logs.EmergencyTail
   alias Pretzel.Logs.Parser
   alias Pretzel.Logs.Sanitizer
   alias Pretzel.Logs.Sanitizer.Result
@@ -31,7 +32,7 @@ defmodule Pretzel.Logs.Ingestor do
 
   @doc false
   @spec admit(GenServer.server(), binary()) ::
-          {:ok, pos_integer()} | {:error, Error.t()}
+          {:ok, pos_integer()} | {:ok, :degraded} | {:error, Error.t()}
   def admit(ingestor, line) when is_binary(line) do
     try do
       GenServer.call(ingestor, {:admit, line}, :infinity)
@@ -48,6 +49,8 @@ defmodule Pretzel.Logs.Ingestor do
        run_id: to_string(Keyword.fetch!(opts, :run_id)),
        source: Keyword.get(opts, :source, :managed_output),
        format: Keyword.get(opts, :format, :text),
+       tail: Keyword.get(opts, :tail, EmergencyTail),
+       flags: EmergencyTail.flags(Keyword.get(opts, :tail, EmergencyTail)),
        max_line_bytes: Keyword.fetch!(opts, :max_line_bytes),
        writer: Keyword.fetch!(opts, :writer),
        sanitizer: Keyword.get(opts, :sanitizer, &Sanitizer.sanitize/2),
@@ -79,7 +82,29 @@ defmodule Pretzel.Logs.Ingestor do
       parser_failure: parsed.parser_failure
     }
 
-    {:reply, Writer.admit(state.writer, record), state}
+    {:reply, store(state, record), state}
+  end
+
+  # A storage failure must never exit this call: the caller is a MuonTrap output
+  # callback, and exiting it would take the managed process down with the log
+  # subsystem. Retaining the record keeps the line and keeps the daemon alive.
+  #
+  # While the tail holds anything, admissions go straight to it even if the writer
+  # has recovered, so a fresh line cannot commit ahead of an older retained one.
+  defp store(state, record) do
+    if EmergencyTail.degraded?(state.flags) do
+      retain(state, record)
+    else
+      case Writer.admit(state.writer, record) do
+        {:ok, cursor} -> {:ok, cursor}
+        {:error, %Error{}} -> retain(state, record)
+      end
+    end
+  end
+
+  defp retain(state, record) do
+    :ok = EmergencyTail.retain(state.tail, record)
+    {:ok, :degraded}
   end
 
   defp unavailable_error do

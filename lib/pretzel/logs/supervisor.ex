@@ -18,6 +18,7 @@ defmodule Pretzel.Logs.Supervisor do
   use Supervisor
 
   alias Pretzel.Error
+  alias Pretzel.Logs.EmergencyTail
   alias Pretzel.Logs.Ingestion
   alias Pretzel.Logs.Migrations
   alias Pretzel.Logs.Reader
@@ -37,7 +38,12 @@ defmodule Pretzel.Logs.Supervisor do
 
   @impl true
   def init(opts) do
-    infrastructure = [{Ingestion, ingestion_opts(opts)}]
+    # The tail starts before the writer and outlives its restarts, so records
+    # retained during a failure survive the child that failed.
+    infrastructure = [
+      {EmergencyTail, emergency_tail_opts(opts)},
+      {Ingestion, ingestion_opts(opts)}
+    ]
 
     case Keyword.fetch(opts, :database) do
       {:ok, database} -> init_writer(database, opts, infrastructure)
@@ -53,6 +59,16 @@ defmodule Pretzel.Logs.Supervisor do
           Keyword.get(opts, :ingestor_supervisor_name, @ingestor_supervisor)
       ],
       Keyword.take(opts, [:max_ingestors])
+    )
+  end
+
+  defp emergency_tail_opts(opts) do
+    Keyword.merge(
+      [
+        name: Keyword.get(opts, :tail_name, EmergencyTail),
+        writer: Keyword.get(opts, :writer_name, Writer)
+      ],
+      Keyword.take(opts, [:max_records, :max_bytes, :retry_interval_ms])
     )
   end
 

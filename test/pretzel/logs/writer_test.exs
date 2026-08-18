@@ -213,6 +213,7 @@ defmodule Pretzel.Logs.WriterTest do
          |> Keyword.put_new(:name, nil)
          |> Keyword.put(:database, database)
          |> Keyword.put(:writer_name, writer_name)
+         |> Keyword.put_new(:tail_name, __MODULE__.Tail)
          |> Keyword.put_new(:registry_name, @registry)
          |> Keyword.put_new(:ingestor_supervisor_name, @ingestor_supervisor)}
       )

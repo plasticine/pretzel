@@ -14,6 +14,7 @@ defmodule Pretzel.Logs do
 
   alias Pretzel.Error
   alias Pretzel.Logs.Cursor
+  alias Pretzel.Logs.EmergencyTail
   alias Pretzel.Logs.Ingestor
   alias Pretzel.Logs.Reader
   alias Pretzel.Logs.Writer
@@ -21,6 +22,7 @@ defmodule Pretzel.Logs do
   @registry Pretzel.Logs.Registry
   @ingestor_supervisor Pretzel.Logs.IngestorSupervisor
   @reader Pretzel.Logs.Reader
+  @tail Pretzel.Logs.EmergencyTail
 
   @doc """
   Starts the sole ingestor for a process run.
@@ -62,11 +64,15 @@ defmodule Pretzel.Logs do
   @doc """
   Sanitizes and durably admits one line for a process run.
 
-  Returns an actionable error when the run no longer has an ingestor. Storage
-  and ingestor failures are values; they do not exit the process callback.
+  Returns the committed cursor, or `{:ok, :degraded}` when the database could not
+  accept the line and the emergency tail retained it instead. Both outcomes keep
+  the line; neither exits the process callback.
+
+  Returns an actionable error only when the caller is at fault, such as a run with
+  no ingestor. Storage failures are never errors here.
   """
   @spec admit(String.t(), String.t() | integer(), binary(), keyword()) ::
-          {:ok, pos_integer()} | {:error, Error.t()}
+          {:ok, pos_integer()} | {:ok, :degraded} | {:error, Error.t()}
   def admit(process_name, run_id, line, opts \\ [])
       when is_binary(process_name) and is_binary(line) do
     registry = Keyword.get(opts, :registry, @registry)
@@ -134,6 +140,35 @@ defmodule Pretzel.Logs do
   def query(opts \\ []) do
     {reader, opts} = Keyword.pop(opts, :reader, @reader)
     Reader.query(reader, opts)
+  end
+
+  @doc """
+  Returns the log subsystem's state and its declared loss counters.
+
+  Reports `:degraded` while the emergency tail still holds records the database has
+  not accepted. Dropped counters are cumulative: they record loss that was declared
+  rather than loss inferred from a gap in cursors.
+  """
+  @spec status(keyword()) :: %{
+          state: :normal | :degraded,
+          retained: non_neg_integer(),
+          retained_bytes: non_neg_integer(),
+          dropped_lines: non_neg_integer(),
+          dropped_bytes: non_neg_integer()
+        }
+  def status(opts \\ []) do
+    EmergencyTail.status(Keyword.get(opts, :tail, @tail))
+  end
+
+  @doc """
+  Returns the records the emergency tail retains, in arrival order.
+
+  Emergency records stay queryable while logging is degraded, so a caller can show
+  output the database has not accepted yet.
+  """
+  @spec emergency_records(keyword()) :: [Writer.Record.t()]
+  def emergency_records(opts \\ []) do
+    EmergencyTail.records(Keyword.get(opts, :tail, @tail))
   end
 
   @doc """

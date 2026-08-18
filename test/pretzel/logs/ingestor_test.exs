@@ -431,7 +431,10 @@ defmodule Pretzel.Logs.IngestorTest do
   defp start_log_infrastructure do
     start_supervised!(
       {LogsSupervisor,
-       name: nil, registry_name: @registry, ingestor_supervisor_name: @ingestor_supervisor}
+       name: nil,
+       tail_name: __MODULE__.Tail,
+       registry_name: @registry,
+       ingestor_supervisor_name: @ingestor_supervisor}
     )
   end
 
@@ -442,6 +445,7 @@ defmodule Pretzel.Logs.IngestorTest do
          name: nil,
          database: database,
          writer_name: @writer,
+         tail_name: __MODULE__.Tail,
          registry_name: @registry,
          ingestor_supervisor_name: @ingestor_supervisor}
       )
