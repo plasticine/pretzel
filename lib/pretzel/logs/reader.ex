@@ -103,7 +103,8 @@ defmodule Pretzel.Logs.Reader do
       :oldest_cursor,
       :newest_cursor,
       :entries,
-      :truncated
+      :truncated,
+      reset: false
     ]
 
     @type t :: %__MODULE__{
@@ -112,7 +113,8 @@ defmodule Pretzel.Logs.Reader do
             oldest_cursor: Cursor.t() | nil,
             newest_cursor: Cursor.t() | nil,
             entries: [Entry.t()],
-            truncated: boolean()
+            truncated: boolean(),
+            reset: boolean()
           }
   end
 
@@ -242,9 +244,25 @@ defmodule Pretzel.Logs.Reader do
   end
 
   defp window(state, direction, process_name, cursor, opts) do
-    with {:ok, generation} <- generation(state, process_name),
-         {:ok, position} <- resolve_cursor(cursor, generation),
-         {:ok, bounds} <- bounds(state, [process_name]),
+    with {:ok, generation} <- generation(state, process_name) do
+      case resolve_cursor(cursor, generation) do
+        {:ok, position} ->
+          build(state, direction, process_name, generation, position, opts, false)
+
+        # Clearing a process retires its generation. Rather than failing a caller
+        # that was paging when the clear landed, serve the newest window of the
+        # new generation and say the position was reset.
+        :stale ->
+          build(state, :newest, process_name, generation, nil, opts, true)
+
+        {:error, error} ->
+          {:error, error}
+      end
+    end
+  end
+
+  defp build(state, direction, process_name, generation, position, opts, reset?) do
+    with {:ok, bounds} <- bounds(state, [process_name]),
          {:ok, entries, truncated} <-
            select(state, direction, generation, position, filters(process_name, opts), opts) do
       {:ok,
@@ -254,7 +272,8 @@ defmodule Pretzel.Logs.Reader do
          oldest_cursor: encode_bound(bounds.oldest, generation),
          newest_cursor: encode_bound(bounds.newest, generation),
          entries: entries,
-         truncated: truncated
+         truncated: truncated,
+         reset: reset?
        }}
     end
   end
@@ -263,8 +282,10 @@ defmodule Pretzel.Logs.Reader do
     process_name = Keyword.get(opts, :process)
 
     with {:ok, generation} <- generation(state, process_name),
-         {:ok, after_position} <- resolve_cursor(Keyword.get(opts, :after_cursor), generation),
-         {:ok, before_position} <- resolve_cursor(Keyword.get(opts, :before_cursor), generation),
+         {:ok, after_position, after_reset?} <-
+           resolve_bound(Keyword.get(opts, :after_cursor), generation),
+         {:ok, before_position, before_reset?} <-
+           resolve_bound(Keyword.get(opts, :before_cursor), generation),
          {:ok, bounds} <- bounds(state, [process_name]),
          # The general query returns the newest matching page, so a cursor bound
          # narrows the range rather than choosing a paging direction.
@@ -281,8 +302,19 @@ defmodule Pretzel.Logs.Reader do
          oldest_cursor: encode_bound(bounds.oldest, generation),
          newest_cursor: encode_bound(bounds.newest, generation),
          entries: entries,
-         truncated: truncated
+         truncated: truncated,
+         reset: after_reset? or before_reset?
        }}
+    end
+  end
+
+  # A retired bound is dropped rather than failing the query, and the window says
+  # the caller's position was reset.
+  defp resolve_bound(token, generation) do
+    case resolve_cursor(token, generation) do
+      {:ok, position} -> {:ok, position, false}
+      :stale -> {:ok, nil, true}
+      {:error, error} -> {:error, error}
     end
   end
 
@@ -314,7 +346,7 @@ defmodule Pretzel.Logs.Reader do
   defp resolve_cursor(token, generation) do
     case Cursor.decode(token) do
       {:ok, ^generation, position} -> {:ok, position}
-      {:ok, _other_generation, _position} -> {:error, stale_cursor_error()}
+      {:ok, _other_generation, _position} -> :stale
       :error -> {:error, invalid_cursor_error()}
     end
   end
@@ -379,14 +411,17 @@ defmodule Pretzel.Logs.Reader do
     {where, params} = compile(filters)
     order = if direction == :after, do: "ASC", else: "DESC"
 
+    # REQ-SEC-005: every dynamic value binds as a parameter, including the page
+    # size. Only the ordering direction and the generated placeholders are
+    # interpolated, and both come from this module rather than from a caller.
     sql = """
     SELECT #{@columns} FROM log_records
     #{where}
     ORDER BY cursor #{order}
-    LIMIT #{limit + 1}
+    LIMIT ?#{length(params) + 1}
     """
 
-    case stream(state, sql, params, limit, generation) do
+    case stream(state, sql, params ++ [limit + 1], limit, generation) do
       {:ok, entries, truncated} ->
         entries = if order == "DESC", do: Enum.reverse(entries), else: entries
         {:ok, entries, truncated}
@@ -545,17 +580,6 @@ defmodule Pretzel.Logs.Reader do
       message: "could not read the log database #{database}: #{inspect(reason)}. #{correction}",
       path: database,
       field: :logs,
-      correction: correction
-    }
-  end
-
-  defp stale_cursor_error do
-    correction = "Request the newest window again, then page from its cursors."
-
-    %Error{
-      message: "the cursor belongs to a cleared log generation. #{correction}",
-      path: "",
-      field: :cursor,
       correction: correction
     }
   end

@@ -79,6 +79,13 @@ defmodule Pretzel.Logs.Writer do
   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
   """
 
+  @bump_generation_sql """
+  INSERT INTO log_generations (process_name, generation) VALUES (?1, 1)
+  ON CONFLICT (process_name) DO UPDATE SET generation = generation + 1
+  """
+
+  @generation_sql "SELECT generation FROM log_generations WHERE process_name = ?1"
+
   @doc """
   Starts the single writer for an initialized `:connection` and its `:database` path.
 
@@ -124,6 +131,22 @@ defmodule Pretzel.Logs.Writer do
     end
   end
 
+  @doc """
+  Deletes one process history and increments its log generation atomically.
+
+  Returns the new generation. A pending batch commits first, so a clear never
+  races admissions that were accepted before it was requested; those records are
+  committed, then deleted with the rest of the generation.
+
+  Confirmation belongs to the CLI, not to this call.
+  """
+  @spec clear(GenServer.server(), String.t()) :: {:ok, non_neg_integer()} | {:error, Error.t()}
+  def clear(writer, process_name) when is_binary(process_name) do
+    GenServer.call(writer, {:clear, process_name}, :infinity)
+  catch
+    :exit, _reason -> {:error, unavailable_error()}
+  end
+
   @impl true
   def handle_call({:admit, record}, from, state) do
     state = enqueue(state, record, from)
@@ -132,6 +155,16 @@ defmodule Pretzel.Logs.Writer do
       flush(state)
     else
       {:noreply, state}
+    end
+  end
+
+  def handle_call({:clear, process_name}, _from, state) do
+    case drain(state) do
+      {:ok, drained} ->
+        reply_clear(drained, process_name)
+
+      {:error, error, drained} ->
+        {:stop, {:batch_failed, error.message}, {:error, error}, drained}
     end
   end
 
@@ -197,18 +230,94 @@ defmodule Pretzel.Logs.Writer do
   end
 
   defp flush(state) do
+    case drain(state) do
+      {:ok, drained} -> {:noreply, drained}
+      {:error, error, drained} -> {:stop, {:batch_failed, error.message}, drained}
+    end
+  end
+
+  # Commits whatever is pending and answers its callers, so another write can run
+  # against a connection with no open batch.
+  defp drain(%{batch_count: 0} = state), do: {:ok, state}
+
+  defp drain(state) do
     cancel_flush(state.flush_timer)
     batch = Enum.reverse(state.batch)
 
     case commit_batch(state, batch) do
       {:ok, cursors} ->
         reply_successes(batch, cursors)
-        {:noreply, clear_batch(state)}
+        {:ok, clear_batch(state)}
 
       {:error, reason} ->
         error = writer_error(state.database, "batch failed: #{reason}")
         reply_errors(batch, error)
-        {:stop, {:batch_failed, error.message}, clear_batch(state)}
+        {:error, error, clear_batch(state)}
+    end
+  end
+
+  defp reply_clear(state, process_name) do
+    case clear_process(state, process_name) do
+      {:ok, generation} ->
+        {:reply, {:ok, generation}, state}
+
+      {:error, reason} ->
+        error = writer_error(state.database, "clear failed: #{reason}")
+        {:stop, {:clear_failed, error.message}, {:error, error}, state}
+    end
+  end
+
+  # REQ-LOG-019: the delete and the generation increment share one transaction, so
+  # a reader can never observe emptied rows still carrying the old generation.
+  defp clear_process(state, process_name) do
+    with :ok <- execute(state.connection, "BEGIN IMMEDIATE"),
+         :ok <- run(state, "DELETE FROM log_records WHERE process_name = ?1", [process_name]),
+         :ok <- run(state, @bump_generation_sql, [process_name]),
+         {:ok, generation} <- fetch_generation(state, process_name),
+         :ok <- execute(state.connection, "COMMIT") do
+      {:ok, generation}
+    else
+      {:error, reason} ->
+        Sqlite3.execute(state.connection, "ROLLBACK")
+        {:error, reason}
+    end
+  end
+
+  defp run(state, sql, params) do
+    case Sqlite3.prepare(state.connection, sql) do
+      {:ok, statement} ->
+        result =
+          with :ok <- Sqlite3.bind(statement, params),
+               :done <- Sqlite3.step(state.connection, statement) do
+            :ok
+          else
+            unexpected -> {:error, inspect(unexpected)}
+          end
+
+        Sqlite3.release(state.connection, statement)
+        result
+
+      {:error, reason} ->
+        {:error, inspect(reason)}
+    end
+  end
+
+  defp fetch_generation(state, process_name) do
+    case Sqlite3.prepare(state.connection, @generation_sql) do
+      {:ok, statement} ->
+        result =
+          with :ok <- Sqlite3.bind(statement, [process_name]),
+               {:ok, [[generation]]} <- Sqlite3.fetch_all(state.connection, statement) do
+            {:ok, generation}
+          else
+            unexpected -> {:error, inspect(unexpected)}
+          end
+
+        Sqlite3.release(state.connection, statement)
+        result
+
+      {:error, reason} ->
+        {:error, inspect(reason)}
     end
   end
 

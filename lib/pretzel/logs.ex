@@ -136,6 +136,21 @@ defmodule Pretzel.Logs do
     Reader.query(reader, opts)
   end
 
+  @doc """
+  Deletes one process history and returns its new log generation.
+
+  The delete and the generation increment share one transaction, so a reader
+  never sees emptied rows still carrying the old generation. A caller holding a
+  cursor from the retired generation receives a reset window rather than an error.
+
+  Another process history is untouched. Confirmation belongs to the CLI.
+  """
+  @spec clear(String.t(), keyword()) :: {:ok, non_neg_integer()} | {:error, Error.t()}
+  def clear(process_name, opts \\ []) when is_binary(process_name) do
+    writer = Keyword.get(opts, :writer, Writer)
+    Writer.clear(writer, process_name)
+  end
+
   # `Registry.lookup/2` raises once the registry's tables are gone, so a
   # callback racing an ingestion rebuild would exit on a healthy line. Report
   # the outage as a value instead.

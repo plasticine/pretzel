@@ -74,6 +74,16 @@ defmodule Pretzel do
   defdelegate log_query(opts \\ []), to: Logs, as: :query
 
   @doc """
+  Deletes one process log history and returns its new generation.
+
+  Takes no confirmation parameter: confirming a destructive command belongs to the
+  CLI, not to this boundary. A caller still paging the retired generation receives
+  a window whose `reset` is true rather than an error.
+  """
+  @spec clear_log(String.t(), keyword()) :: {:ok, non_neg_integer()} | {:error, Error.t()}
+  defdelegate clear_log(name, opts \\ []), to: Logs, as: :clear
+
+  @doc """
   Starts a process after marking its dependency closure as desired.
   """
   @spec start_process(String.t()) :: :ok | {:error, Error.t()}

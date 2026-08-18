@@ -212,7 +212,7 @@ defmodule Pretzel.Logs.ReaderTest do
       assert error.field == :cursor
     end
 
-    test "reports a cursor from a cleared generation as stale", %{
+    test "resets a cursor from a retired generation instead of failing", %{
       database: database,
       window: window
     } do
@@ -223,9 +223,15 @@ defmodule Pretzel.Logs.ReaderTest do
         "INSERT INTO log_generations (process_name, generation) VALUES ('web', 1)"
       )
 
-      assert {:error, error} = Logs.window_after("web", cursor, reader: @reader)
-      assert error.message =~ "cleared log generation"
-      assert error.correction =~ "newest window"
+      assert {:ok, reset} = Logs.window_after("web", cursor, reader: @reader)
+      assert reset.reset == true
+      assert reset.generation == 1
+      assert messages(reset) == ["line-1", "line-2", "line-3"]
+    end
+
+    test "reports no reset while the generation still matches", %{window: window} do
+      assert {:ok, next} = Logs.window_after("web", window.oldest_cursor, reader: @reader)
+      assert next.reset == false
     end
 
     test "issues cursors carrying the current generation", %{database: database} do
@@ -244,6 +250,8 @@ defmodule Pretzel.Logs.ReaderTest do
   end
 
   describe "query/1" do
+    @describetag :filters
+
     setup %{database: database} do
       seed!(database, [
         [process_name: "web", run_id: "run-1", message: "a", level: "debug"],
