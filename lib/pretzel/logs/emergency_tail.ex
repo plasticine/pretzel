@@ -29,6 +29,7 @@ defmodule Pretzel.Logs.EmergencyTail do
 
   use GenServer
 
+  alias Pretzel.Logs.Telemetry
   alias Pretzel.Logs.Writer
   alias Pretzel.Logs.Writer.Record
 
@@ -153,7 +154,9 @@ defmodule Pretzel.Logs.EmergencyTail do
 
   @impl true
   def handle_call({:retain, record}, _from, state) do
+    before = state
     state = state |> append(record) |> enforce_bounds() |> degrade()
+    report_drops(before, state)
     schedule_retry(state)
     {:reply, :ok, state}
   end
@@ -189,6 +192,20 @@ defmodule Pretzel.Logs.EmergencyTail do
         schedule_retry(state)
         {:noreply, state}
     end
+  end
+
+  # Loss is declared, never silent: every overflow reports the lines and bytes it
+  # gave up as soon as it happens.
+  defp report_drops(before, state) do
+    lines = state.dropped_lines - before.dropped_lines
+
+    if lines > 0 do
+      Telemetry.dropped(%{lines: lines, bytes: state.dropped_bytes - before.dropped_bytes}, %{
+        reason: :emergency_tail_overflow
+      })
+    end
+
+    :ok
   end
 
   defp append(state, record) do

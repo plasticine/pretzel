@@ -8,6 +8,7 @@ defmodule Pretzel.Logs.Ingestor do
   alias Pretzel.Logs.Parser
   alias Pretzel.Logs.Sanitizer
   alias Pretzel.Logs.Sanitizer.Result
+  alias Pretzel.Logs.Telemetry
   alias Pretzel.Logs.Writer
   alias Pretzel.Logs.Writer.Record
 
@@ -82,8 +83,30 @@ defmodule Pretzel.Logs.Ingestor do
       parser_failure: parsed.parser_failure
     }
 
-    {:reply, store(state, record), state}
+    {duration_us, result} = :timer.tc(fn -> store(state, record) end)
+
+    Telemetry.admission(
+      %{
+        duration_us: duration_us,
+        received_bytes: byte_size(line),
+        stored_bytes: byte_size(sanitized.message)
+      },
+      %{
+        process_name: state.process_name,
+        source: state.source,
+        outcome: outcome(result),
+        truncated: sanitized.truncated,
+        invalid_utf8: sanitized.invalid_utf8,
+        parser_failure: parsed.parser_failure
+      }
+    )
+
+    {:reply, result, state}
   end
+
+  defp outcome({:ok, :degraded}), do: :degraded
+  defp outcome({:ok, _cursor}), do: :committed
+  defp outcome({:error, _error}), do: :failed
 
   # A storage failure must never exit this call: the caller is a MuonTrap output
   # callback, and exiting it would take the managed process down with the log

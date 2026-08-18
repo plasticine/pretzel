@@ -43,6 +43,7 @@ defmodule Pretzel.Logs.Reader do
   alias Pretzel.Logs.Cursor
   alias Pretzel.Logs.Migrations
   alias Pretzel.Logs.Parser
+  alias Pretzel.Logs.Telemetry
 
   defmodule Entry do
     @moduledoc """
@@ -224,11 +225,34 @@ defmodule Pretzel.Logs.Reader do
 
   @impl true
   def handle_call({:window, direction, process_name, cursor, opts}, _from, state) do
-    {:reply, window(state, direction, process_name, cursor, opts), state}
+    {:reply, measured(direction, fn -> window(state, direction, process_name, cursor, opts) end),
+     state}
   end
 
   def handle_call({:query, opts}, _from, state) do
-    {:reply, general_query(state, opts), state}
+    {:reply, measured(:query, fn -> general_query(state, opts) end), state}
+  end
+
+  defp measured(kind, work) do
+    {duration_us, result} = :timer.tc(work)
+
+    case result do
+      {:ok, %Window{} = window} ->
+        Telemetry.query(
+          %{
+            records: length(window.entries),
+            bytes:
+              Enum.reduce(window.entries, 0, fn entry, total -> total + entry_bytes(entry) end),
+            duration_us: duration_us
+          },
+          %{kind: kind, truncated: window.truncated, reset: window.reset}
+        )
+
+      _error ->
+        :ok
+    end
+
+    result
   end
 
   @impl true

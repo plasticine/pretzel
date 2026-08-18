@@ -84,6 +84,24 @@ defmodule Pretzel do
   defdelegate clear_log(name, opts \\ []), to: Logs, as: :clear
 
   @doc """
+  Returns whether logging is normal or degraded, with its declared loss counters.
+
+  Dropped counters record loss the subsystem declared rather than loss inferred
+  from a gap in cursors, so a caller can show exactly what was given up.
+  """
+  @spec log_status(keyword()) :: Logs.status()
+  defdelegate log_status(opts \\ []), to: Logs, as: :status
+
+  @doc """
+  Returns log records the database has not accepted yet, in arrival order.
+
+  Emergency records stay queryable while logging is degraded, so output is visible
+  before it is durable.
+  """
+  @spec emergency_log_records(keyword()) :: [struct()]
+  defdelegate emergency_log_records(opts \\ []), to: Logs, as: :emergency_records
+
+  @doc """
   Starts a process after marking its dependency closure as desired.
   """
   @spec start_process(String.t()) :: :ok | {:error, Error.t()}

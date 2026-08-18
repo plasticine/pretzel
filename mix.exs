@@ -54,6 +54,9 @@ defmodule Pretzel.MixProject do
       {:burrito, "1.6.0"},
       {:exqlite, "0.39.0"},
       {:muontrap, "2.0.0-rc.1"},
+      # Already in the lock through Exqlite's connection stack. Declared here
+      # because the log subsystem emits measurements directly.
+      {:telemetry, "1.4.2"},
       {:toml, "0.7.0"}
     ]
   end

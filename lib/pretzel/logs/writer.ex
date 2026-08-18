@@ -12,6 +12,7 @@ defmodule Pretzel.Logs.Writer do
 
   alias Exqlite.Sqlite3
   alias Pretzel.Error
+  alias Pretzel.Logs.Telemetry
 
   defmodule Record do
     @moduledoc """
@@ -338,12 +339,19 @@ defmodule Pretzel.Logs.Writer do
     cancel_flush(state.flush_timer)
     batch = Enum.reverse(state.batch)
 
-    case commit_batch(state, batch) do
+    {duration_us, result} = :timer.tc(fn -> commit_batch(state, batch) end)
+
+    case result do
       {:ok, cursors} ->
+        Telemetry.batch(%{records: length(batch), duration_us: duration_us}, %{
+          outcome: :committed
+        })
+
         reply_successes(batch, cursors)
         {:ok, clear_batch(state)}
 
       {:error, reason} ->
+        Telemetry.failure(%{records: length(batch)}, %{operation: :batch})
         error = writer_error(state.database, "batch failed: #{reason}")
         reply_errors(batch, error)
         {:error, error, clear_batch(state)}
@@ -356,6 +364,7 @@ defmodule Pretzel.Logs.Writer do
         {:reply, {:ok, generation}, state}
 
       {:error, reason} ->
+        Telemetry.failure(%{records: 0}, %{operation: :clear})
         error = writer_error(state.database, "clear failed: #{reason}")
         {:stop, {:clear_failed, error.message}, {:error, error}, state}
     end
@@ -378,11 +387,15 @@ defmodule Pretzel.Logs.Writer do
   end
 
   defp reply_prune(state, opts) do
-    case prune_chunk(state, opts) do
+    {duration_us, result} = :timer.tc(fn -> prune_chunk(state, opts) end)
+
+    case result do
       {:ok, deleted} ->
+        Telemetry.retention(%{deleted: deleted, duration_us: duration_us}, %{})
         {:reply, {:ok, deleted}, state}
 
       {:error, reason} ->
+        Telemetry.failure(%{records: 0}, %{operation: :retention})
         error = writer_error(state.database, "retention failed: #{reason}")
         {:stop, {:retention_failed, error.message}, {:error, error}, state}
     end

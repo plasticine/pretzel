@@ -24,6 +24,15 @@ defmodule Pretzel.Logs do
   @reader Pretzel.Logs.Reader
   @tail Pretzel.Logs.EmergencyTail
 
+  @typedoc "The log subsystem's state and its declared loss counters."
+  @type status :: %{
+          state: :normal | :degraded,
+          retained: non_neg_integer(),
+          retained_bytes: non_neg_integer(),
+          dropped_lines: non_neg_integer(),
+          dropped_bytes: non_neg_integer()
+        }
+
   @doc """
   Starts the sole ingestor for a process run.
 
@@ -149,13 +158,7 @@ defmodule Pretzel.Logs do
   not accepted. Dropped counters are cumulative: they record loss that was declared
   rather than loss inferred from a gap in cursors.
   """
-  @spec status(keyword()) :: %{
-          state: :normal | :degraded,
-          retained: non_neg_integer(),
-          retained_bytes: non_neg_integer(),
-          dropped_lines: non_neg_integer(),
-          dropped_bytes: non_neg_integer()
-        }
+  @spec status(keyword()) :: status()
   def status(opts \\ []) do
     EmergencyTail.status(Keyword.get(opts, :tail, @tail))
   end
