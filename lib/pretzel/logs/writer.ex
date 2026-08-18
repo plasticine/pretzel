@@ -86,6 +86,35 @@ defmodule Pretzel.Logs.Writer do
 
   @generation_sql "SELECT generation FROM log_generations WHERE process_name = ?1"
 
+  @processes_sql "SELECT DISTINCT process_name FROM log_records"
+
+  @delete_expired_sql """
+  DELETE FROM log_records WHERE cursor IN (
+    SELECT cursor FROM log_records
+    WHERE arrival_at_utc_us < ?1
+    ORDER BY cursor ASC
+    LIMIT ?2
+  )
+  """
+
+  # The subquery names the newest cursor still inside the count limit. A process
+  # holding no more than the limit yields NULL, and `cursor <= NULL` matches
+  # nothing, so a short history is left alone without a separate branch.
+  @delete_excess_sql """
+  DELETE FROM log_records WHERE cursor IN (
+    SELECT cursor FROM log_records
+    WHERE process_name = ?1
+      AND cursor <= (
+        SELECT cursor FROM log_records
+        WHERE process_name = ?1
+        ORDER BY cursor DESC
+        LIMIT 1 OFFSET ?2
+      )
+    ORDER BY cursor ASC
+    LIMIT ?3
+  )
+  """
+
   @doc """
   Starts the single writer for an initialized `:connection` and its `:database` path.
 
@@ -147,6 +176,27 @@ defmodule Pretzel.Logs.Writer do
     :exit, _reason -> {:error, unavailable_error()}
   end
 
+  @doc """
+  Deletes at most `:chunk` retention-eligible rows and returns how many went.
+
+  A row is eligible once it passes `:before_us` or once its process holds more
+  than `:line_retention` rows. Both limits apply, and either alone makes a row
+  removable.
+
+  One call is deliberately small. The caller repeats it until a pass returns fewer
+  than `:chunk`, which keeps every delete short enough that queued admissions
+  interleave between chunks rather than waiting behind one long transaction.
+
+  Never reclaims file space: no caller runs a foreground `VACUUM`.
+  """
+  @spec prune(GenServer.server(), keyword()) ::
+          {:ok, non_neg_integer()} | {:error, Error.t()}
+  def prune(writer, opts) do
+    GenServer.call(writer, {:prune, opts}, :infinity)
+  catch
+    :exit, _reason -> {:error, unavailable_error()}
+  end
+
   @impl true
   def handle_call({:admit, record}, from, state) do
     state = enqueue(state, record, from)
@@ -162,6 +212,16 @@ defmodule Pretzel.Logs.Writer do
     case drain(state) do
       {:ok, drained} ->
         reply_clear(drained, process_name)
+
+      {:error, error, drained} ->
+        {:stop, {:batch_failed, error.message}, {:error, error}, drained}
+    end
+  end
+
+  def handle_call({:prune, opts}, _from, state) do
+    case drain(state) do
+      {:ok, drained} ->
+        reply_prune(drained, opts)
 
       {:error, error, drained} ->
         {:stop, {:batch_failed, error.message}, {:error, error}, drained}
@@ -280,6 +340,94 @@ defmodule Pretzel.Logs.Writer do
       {:error, reason} ->
         Sqlite3.execute(state.connection, "ROLLBACK")
         {:error, reason}
+    end
+  end
+
+  defp reply_prune(state, opts) do
+    case prune_chunk(state, opts) do
+      {:ok, deleted} ->
+        {:reply, {:ok, deleted}, state}
+
+      {:error, reason} ->
+        error = writer_error(state.database, "retention failed: #{reason}")
+        {:stop, {:retention_failed, error.message}, {:error, error}, state}
+    end
+  end
+
+  # Retention deletes rows only. It never touches `log_generations`, so a cursor
+  # stays valid across a pass and only the oldest available position moves.
+  defp prune_chunk(state, opts) do
+    chunk = Keyword.fetch!(opts, :chunk)
+
+    with :ok <- execute(state.connection, "BEGIN IMMEDIATE"),
+         {:ok, expired} <- delete_expired(state, Keyword.get(opts, :before_us), chunk),
+         {:ok, excess} <-
+           delete_excess(state, Keyword.get(opts, :line_retention), chunk - expired),
+         :ok <- execute(state.connection, "COMMIT") do
+      {:ok, expired + excess}
+    else
+      {:error, reason} ->
+        Sqlite3.execute(state.connection, "ROLLBACK")
+        {:error, reason}
+    end
+  end
+
+  defp delete_expired(_state, nil, _budget), do: {:ok, 0}
+  defp delete_expired(_state, _before_us, budget) when budget <= 0, do: {:ok, 0}
+
+  defp delete_expired(state, before_us, budget) do
+    with :ok <- run(state, @delete_expired_sql, [before_us, budget]) do
+      changes(state)
+    end
+  end
+
+  defp delete_excess(_state, nil, _budget), do: {:ok, 0}
+  defp delete_excess(_state, _line_retention, budget) when budget <= 0, do: {:ok, 0}
+
+  defp delete_excess(state, line_retention, budget) do
+    with {:ok, processes} <- process_names(state) do
+      Enum.reduce_while(processes, {:ok, 0}, fn process_name, {:ok, deleted} ->
+        remaining = budget - deleted
+
+        if remaining <= 0 do
+          {:halt, {:ok, deleted}}
+        else
+          case delete_process_excess(state, process_name, line_retention, remaining) do
+            {:ok, count} -> {:cont, {:ok, deleted + count}}
+            {:error, _reason} = error -> {:halt, error}
+          end
+        end
+      end)
+    end
+  end
+
+  defp delete_process_excess(state, process_name, line_retention, budget) do
+    with :ok <- run(state, @delete_excess_sql, [process_name, line_retention, budget]) do
+      changes(state)
+    end
+  end
+
+  defp process_names(state) do
+    case Sqlite3.prepare(state.connection, @processes_sql) do
+      {:ok, statement} ->
+        result =
+          case Sqlite3.fetch_all(state.connection, statement) do
+            {:ok, rows} -> {:ok, Enum.map(rows, fn [name] -> name end)}
+            {:error, reason} -> {:error, inspect(reason)}
+          end
+
+        Sqlite3.release(state.connection, statement)
+        result
+
+      {:error, reason} ->
+        {:error, inspect(reason)}
+    end
+  end
+
+  defp changes(state) do
+    case Sqlite3.changes(state.connection) do
+      {:ok, count} -> {:ok, count}
+      {:error, reason} -> {:error, inspect(reason)}
     end
   end
 

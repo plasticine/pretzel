@@ -21,6 +21,7 @@ defmodule Pretzel.Logs.Supervisor do
   alias Pretzel.Logs.Ingestion
   alias Pretzel.Logs.Migrations
   alias Pretzel.Logs.Reader
+  alias Pretzel.Logs.Retention
   alias Pretzel.Logs.Writer
 
   @registry Pretzel.Logs.Registry
@@ -55,6 +56,13 @@ defmodule Pretzel.Logs.Supervisor do
     )
   end
 
+  defp retention_opts(opts, writer_name) do
+    Keyword.merge(
+      [writer: writer_name, name: Keyword.get(opts, :retention_name, Retention)],
+      Keyword.take(opts, [:time_retention_ms, :line_retention, :chunk, :interval_ms, :clock])
+    )
+  end
+
   defp init_writer(database, opts, infrastructure) do
     case Migrations.initialize(database) do
       {:ok, connection} ->
@@ -65,7 +73,8 @@ defmodule Pretzel.Logs.Supervisor do
           infrastructure ++
             [
               {Writer, database: database, connection: connection, name: writer_name},
-              {Reader, database: database, name: reader_name}
+              {Reader, database: database, name: reader_name},
+              {Retention, retention_opts(opts, writer_name)}
             ]
 
         Supervisor.init(children, strategy: :one_for_one)
